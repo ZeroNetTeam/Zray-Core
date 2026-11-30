@@ -27,9 +27,12 @@ use zero_net::{FetchLimits, FetchOptions, Fetched, Validators};
 pub const MAX_FEED_BYTES: usize = 16 * 1024 * 1024;
 
 /// One subscription source.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FeedSource {
     pub id: String,
+    /// The primary address, required unless `urls` names one first (see
+    /// [`FeedSource::addresses`]); serde fills it from that list when it is
+    /// missing, so an app can send a list alone.
     pub url: String,
     #[serde(default = "default_tier")]
     pub tier: u32,
@@ -46,10 +49,87 @@ pub struct FeedSource {
     /// in Iran, so a feed carries more than one where it can.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirrors: Vec<String>,
+    /// More addresses for the same body, tried after `url` and `mirrors`, in
+    /// order. The app sends the same file's jsDelivr copy here. An entry that
+    /// is not an `http(s)` URL is ignored rather than failing the source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub urls: Vec<String>,
+}
+
+/// A feed from the app's request, where `url` may be left out when `urls`
+/// begins with a usable address: the first such address becomes the primary,
+/// so a source with only the list still has an address to start from. A
+/// source with neither is an error, as a missing `url` has always been.
+impl<'de> Deserialize<'de> for FeedSource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        #[derive(Deserialize)]
+        struct Raw {
+            id: String,
+            #[serde(default)]
+            url: Option<String>,
+            #[serde(default = "default_tier")]
+            tier: u32,
+            #[serde(default)]
+            sig_url: Option<String>,
+            #[serde(default)]
+            mirrors: Vec<String>,
+            #[serde(default)]
+            urls: Vec<String>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let url = match raw.url.filter(|url| !url.is_empty()) {
+            Some(url) => url,
+            None => raw
+                .urls
+                .iter()
+                .find(|url| is_http_url(url))
+                .cloned()
+                .ok_or_else(|| D::Error::missing_field("url"))?,
+        };
+        Ok(FeedSource {
+            id: raw.id,
+            url,
+            tier: raw.tier,
+            sig_url: raw.sig_url,
+            mirrors: raw.mirrors,
+            urls: raw.urls,
+        })
+    }
 }
 
 fn default_tier() -> u32 {
     1
+}
+
+impl FeedSource {
+    /// Every address of this feed in the order to try, without repeats: the
+    /// primary, then its `mirrors`, then its `urls` (an app may send one
+    /// mirror in both lists). Empty entries and anything that is not an
+    /// `http(s)` address are dropped, so a hostile list cannot put a `file:`
+    /// address here; the primary is never re-validated, because a source
+    /// with no usable address left must fail its fetch as it always has.
+    fn addresses(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        let candidates = std::iter::once(self.url.as_str())
+            .chain(self.mirrors.iter().map(String::as_str))
+            .chain(self.urls.iter().map(String::as_str));
+        for url in candidates {
+            if (url == self.url || is_http_url(url)) && !out.contains(&url) {
+                out.push(url);
+            }
+        }
+        out
+    }
+}
+
+/// Whether `url` is an absolute `http`/`https` address; the only scheme the
+/// fetch below speaks.
+fn is_http_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    matches!(rest, Some(host) if !host.is_empty() && !host.starts_with('/'))
 }
 
 /// How a feed body was obtained.
@@ -183,10 +263,10 @@ fn signature_urls(source: &FeedSource, url: &str) -> Vec<String> {
         return vec![sig_url.to_string()];
     }
     let mut urls: Vec<String> = Vec::new();
-    for candidate in std::iter::once(url)
-        .chain(std::iter::once(source.url.as_str()))
-        .chain(source.mirrors.iter().map(String::as_str))
-    {
+    // The signature of whichever address answered, then the kind of address
+    // the primary's own `.sig` lives at, in case another CDN hosts segments
+    // differently.
+    for candidate in std::iter::once(url).chain(source.addresses()) {
         let sig = format!("{candidate}.sig");
         if !urls.contains(&sig) {
             urls.push(sig);
@@ -197,10 +277,13 @@ fn signature_urls(source: &FeedSource, url: &str) -> Vec<String> {
 
 /// Fetch one feed, consulting and updating the cache in `cache_dir` (if any).
 ///
-/// The primary URL is tried first, then each mirror: a host that is filtered
-/// today but not tomorrow (or the reverse) does not decide whether discovery
-/// has anything to read. Validators are replayed only for the URL that issued
-/// them, so a mirror is never told "not modified" about another host's file.
+/// The primary URL is tried first, then each mirror, then each entry of
+/// `urls`: a host that is filtered today but not tomorrow (or the reverse)—
+/// `raw.githubusercontent.com` often is, `cdn.jsdelivr.net` less so—does not
+/// decide whether discovery has anything to read. Validators are replayed
+/// only for the URL that issued them, so a mirror is never told "not
+/// modified" about another host's file. `timeout` is the whole feed's budget:
+/// several dead addresses fail in that time, not that many times over.
 pub async fn fetch_feed(
     source: &FeedSource,
     cache_dir: Option<&Path>,
@@ -217,9 +300,24 @@ pub async fn fetch_feed(
             .and_then(|bytes| serde_json::from_slice::<Meta>(&bytes).ok())
     });
 
+    // `timeout` bounds the whole feed: a fallback list must not multiply a
+    // user's wait the way one budget per address would.
+    let started = std::time::Instant::now();
+    let deadline_margin = Duration::from_millis(250);
+    let budget = |total: Duration| {
+        total
+            .saturating_sub(started.elapsed())
+            .checked_sub(deadline_margin)
+            .filter(|left| !left.is_zero())
+    };
     let mut last_error: Option<String> = None;
-    for url in std::iter::once(source.url.as_str()).chain(source.mirrors.iter().map(String::as_str))
-    {
+    for (attempt, url) in source.addresses().into_iter().enumerate() {
+        let Some(left) = budget(timeout) else {
+            last_error = Some(last_error.unwrap_or_else(|| {
+                format!("timed out after {timeout:?} before {url} could be tried")
+            }));
+            continue;
+        };
         // Validators are only replayed for the URL they were issued by: a
         // source that moved must not be told "not modified" about a
         // different file.
@@ -232,7 +330,7 @@ pub async fn fetch_feed(
         };
         let limits = FetchLimits {
             max_bytes: MAX_FEED_BYTES,
-            timeout,
+            timeout: left,
             max_redirects: 5,
         };
         let fetched = zero_net::fetch_with(
@@ -268,7 +366,15 @@ pub async fn fetch_feed(
                 // compiled in, so a keyless build still works. NotModified and
                 // Cached bodies were verified when first stored.
                 if source.sig_url.is_some() && crate::sign::key_configured() {
-                    match verify_body(&signature_urls(source, url), text.as_bytes(), timeout).await
+                    // The signature check gets a budget of its own: a body
+                    // that just arrived on a slow link must not fail for want
+                    // of time to prove it.
+                    match verify_body(
+                        &signature_urls(source, url),
+                        text.as_bytes(),
+                        timeout.saturating_sub(deadline_margin),
+                    )
+                    .await
                     {
                         Ok(true) => {}
                         Ok(false) => {
@@ -284,6 +390,9 @@ pub async fn fetch_feed(
                             continue;
                         }
                     }
+                }
+                if attempt > 0 {
+                    tracing::info!(id = %source.id, %url, "feed fetched from a fallback address");
                 }
                 if let (Some(dir), Some((body_path, meta_path))) = (cache_dir, &files) {
                     let written = std::fs::create_dir_all(dir)
@@ -400,6 +509,7 @@ mod tests {
             tier: 1,
             sig_url: None,
             mirrors: Vec::new(),
+            urls: Vec::new(),
         };
 
         let first = fetch_feed(&source, Some(&dir), Duration::from_secs(5)).await;
@@ -442,6 +552,7 @@ mod tests {
             tier: 1,
             sig_url: None,
             mirrors: Vec::new(),
+            urls: Vec::new(),
         };
         let result = fetch_feed(&source, Some(&dir), Duration::from_secs(3)).await;
         assert_eq!(result.status, FeedStatus::Cached);
@@ -473,6 +584,7 @@ mod tests {
             tier: 1,
             sig_url: None,
             mirrors: vec![mirror],
+            urls: Vec::new(),
         };
         let first = fetch_feed(&source, Some(&dir), Duration::from_secs(3)).await;
         assert_eq!(first.status, FeedStatus::Ok);
@@ -485,6 +597,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The app's request shape: `url` plus the same feed's jsDelivr copy in
+    /// `urls`. It parses, keeps the primary first, and one address never
+    /// appears twice even when it is listed in both `urls` and `mirrors`.
+    #[test]
+    fn the_apps_url_list_parses_and_keeps_the_primary_first() {
+        let source: FeedSource = serde_json::from_str(
+            r#"{"id":"matin","url":"https://raw.example/m.txt","tier":1,
+                "urls":["https://cdn.example/m.txt","https://raw.example/m.txt"],
+                "mirrors":["https://cdn.example/m.txt"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            source.addresses(),
+            ["https://raw.example/m.txt", "https://cdn.example/m.txt"]
+        );
+        // A source from before `urls` existed still has its one address.
+        let old: FeedSource = serde_json::from_str(r#"{"id":"x","url":"https://a.example/f"}"#).unwrap();
+        assert_eq!(old.addresses(), ["https://a.example/f"]);
+        // Anything that is not http(s) is not an address to fetch.
+        let noisy: FeedSource = serde_json::from_str(
+            r#"{"id":"x","url":"https://a.example/f","urls":["","file:///etc/passwd","ftp://a.example/f","https://b.example/f"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            noisy.addresses(),
+            ["https://a.example/f", "https://b.example/f"]
+        );
+    }
+
+    /// A `urls` entry alone is enough to name a feed: the first usable one
+    /// becomes the primary, so an app that only sends the list still works.
+    #[test]
+    fn a_source_with_urls_but_no_url_uses_the_first_usable_one() {
+        let source: FeedSource = serde_json::from_str(
+            r#"{"id":"x","urls":["file:///etc/passwd","https://b.example/f"]}"#,
+        )
+        .unwrap();
+        assert_eq!(source.url, "https://b.example/f");
+        assert_eq!(source.addresses(), ["https://b.example/f"]);
+    }
+
     #[test]
     fn a_signature_is_looked_for_on_the_host_that_served_the_body_first() {
         let source = FeedSource {
@@ -493,6 +646,7 @@ mod tests {
             tier: 0,
             sig_url: Some("https://primary.example/f.txt.sig".into()),
             mirrors: vec!["https://mirror.example/f.txt".into()],
+            urls: Vec::new(),
         };
         // Body from the mirror: its own signature first, then the primary's.
         assert_eq!(

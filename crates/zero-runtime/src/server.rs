@@ -1981,6 +1981,7 @@ impl Server {
                 let target = inbound.dokodemo_destination(None);
                 let follow = dokodemo_follow(inbound);
                 transparent = follow == zero_config::Tproxy::Tproxy;
+                let reply_mark = inbound.sockopt.mark;
                 let id = InboundId(idx as u32);
                 if *udp {
                     let tag = inbound.tag.clone();
@@ -1989,7 +1990,7 @@ impl Server {
                         info!(tag = %inbound.tag, %addr, protocol = "dokodemo (tproxy udp)", "listening");
                         let me = Arc::clone(&self);
                         handles_vec.push(tokio::spawn(async move {
-                            me.serve_tproxy_udp(socket, id, tag).await;
+                            me.serve_tproxy_udp(socket, id, tag, reply_mark).await;
                         }));
                     } else if let Some(target) = target.clone() {
                         let socket = UdpSocket::bind(addr).await?;
@@ -3809,6 +3810,7 @@ impl Server {
             no_packet_info: true,
             max_packet_size: 65_535,
             mtu: inherited.map_or(config.mtu, |handover| handover.mtu),
+            backpressure: cfg!(target_os = "linux"),
         };
         let opened = match inherited {
             // SAFETY: the descriptor came from `inherited::take`, which yields
@@ -4255,6 +4257,7 @@ impl Server {
         socket: zero_net::transparent::TransparentUdp,
         id: InboundId,
         tag: Arc<str>,
+        reply_mark: Option<u32>,
     ) {
         type Flow = (SocketAddr, SocketAddr);
         let (mut relay, mut replies) =
@@ -4288,7 +4291,7 @@ impl Server {
                         if senders.len() >= 256 {
                             senders.clear();
                         }
-                        match zero_net::transparent::reply_socket(original) {
+                        match zero_net::transparent::reply_socket(original, reply_mark) {
                             Ok(sender) => {
                                 senders.insert(original, sender);
                             }
@@ -4757,15 +4760,18 @@ impl Server {
         packet: u16,
         peer: SocketAddr,
         destination: Destination,
-        payload: Vec<u8>,
+        payload: bytes::Bytes,
         id: InboundId,
         tag: Arc<str>,
         email: Option<Arc<str>>,
     ) -> Result<(), String> {
         let destination = self.restore_fake_destination(&destination).await;
+        // The SOCKS datagram still owns a `Vec`, so this is the one place the
+        // TUIC payload gets copied; the direct path then sends that buffer
+        // untouched.
         let datagram = socks::UdpDatagram {
             destination: destination.clone(),
-            payload,
+            payload: payload.to_vec(),
         };
         if !self.admit_datagram(email.as_ref(), datagram.payload.len(), 0) {
             return Ok(());
@@ -5873,7 +5879,8 @@ impl Server {
                 &datagram.destination,
                 &datagram.payload,
             )
-            .await;
+            .await
+            .map(|(source, response)| (source, response.to_vec()));
         }
         if let OutboundProtocol::Juicity(juicity) = &outbound.protocol {
             let (address, port) = outbound

@@ -31,6 +31,7 @@ fn source(
             tier,
             sig_url,
             mirrors,
+            urls: Vec::new(),
         },
     }
 }

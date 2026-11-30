@@ -5111,6 +5111,17 @@ fn parse_quic_params(v: &Value, path: &str) -> R<QuicParams> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         max_incoming_streams: number("maxIncomingStreams", 8, u32::MAX as u64)?,
+        // Xray has no such key; sing-box spells the inverse for Hysteria2.
+        // Absent means on, so a config written for Xray gets the disguise.
+        chrome_parrot: v
+            .get("chromeParrot")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                v.get("disableChromeParrot")
+                    .and_then(Value::as_bool)
+                    .map(|off| !off)
+            })
+            .unwrap_or(true),
     })
 }
 

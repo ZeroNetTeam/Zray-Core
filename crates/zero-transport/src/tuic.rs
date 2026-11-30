@@ -9,7 +9,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use bytes::BufMut;
+use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::duplex;
 use tokio::time::{timeout, Duration, Instant};
 use zero_core::{boxed, BoxStream, Destination};
@@ -280,10 +280,10 @@ struct PacketFragment {
     fragment_total: u8,
     fragment_id: u8,
     destination: Option<Destination>,
-    payload: Vec<u8>,
+    payload: Bytes,
 }
 
-type ReassembledPacket = (u16, u16, Destination, Vec<u8>);
+type ReassembledPacket = (u16, u16, Destination, Bytes);
 
 fn decode_packet_fragment(data: &[u8]) -> Result<PacketFragment, String> {
     if data.len() < 10 || data[0] != VERSION || data[1] != PACKET {
@@ -314,8 +314,8 @@ fn decode_packet_fragment(data: &[u8]) -> Result<PacketFragment, String> {
         .ok_or_else(|| "TUIC packet length overflow".to_string())?;
     let payload = data
         .get(offset..end)
-        .ok_or_else(|| "TUIC packet payload is truncated".to_string())?
-        .to_vec();
+        .ok_or_else(|| "TUIC packet payload is truncated".to_string())?;
+    let payload = Bytes::copy_from_slice(payload);
     if end != data.len() {
         return Err("TUIC packet has trailing bytes".into());
     }
@@ -334,7 +334,7 @@ struct PacketReassembler {
     packet: u16,
     fragment_total: u8,
     destination: Option<Destination>,
-    received: Vec<Option<Vec<u8>>>,
+    received: Vec<Option<Bytes>>,
     received_count: u8,
     payload_len: usize,
 }
@@ -387,16 +387,23 @@ impl PacketReassembler {
             .destination
             .take()
             .ok_or_else(|| "TUIC packet completed without a destination".to_string())?;
-        let mut payload = Vec::with_capacity(self.payload_len);
+        // One buffer for the joined datagram: every fragment is copied into it
+        // exactly once, then the buffer is handed out cheaply as a `Bytes`.
+        let mut payload = BytesMut::with_capacity(self.payload_len);
         for fragment in &mut self.received {
             payload.extend_from_slice(
                 fragment
                     .take()
                     .ok_or_else(|| "TUIC packet has a missing fragment".to_string())?
-                    .as_slice(),
+                    .as_ref(),
             );
         }
-        Ok(Some((self.association, self.packet, destination, payload)))
+        Ok(Some((
+            self.association,
+            self.packet,
+            destination,
+            payload.freeze(),
+        )))
     }
 }
 
@@ -415,7 +422,7 @@ pub enum Accepted {
         association: u16,
         packet: u16,
         destination: Destination,
-        payload: Vec<u8>,
+        payload: Bytes,
         peer: SocketAddr,
         uuid: [u8; 16],
     },
@@ -426,7 +433,20 @@ pub fn encode_packet(
     packet: u16,
     destination: &Destination,
     payload: &[u8],
-) -> Result<Vec<u8>, String> {
+) -> Result<Bytes, String> {
+    encode_packet_bytes(association, packet, destination, payload)
+}
+
+/// Same frame as [`encode_packet`], kept as a separate entry point for callers
+/// that will send the bytes as-is (a QUIC datagram or a stream write) and
+/// want to avoid copying them into another `Vec` first. The returned buffer
+/// holds exactly one writeable allocation with no spare capacity.
+pub fn encode_packet_bytes(
+    association: u16,
+    packet: u16,
+    destination: &Destination,
+    payload: &[u8],
+) -> Result<Bytes, String> {
     if destination.network != zero_core::Network::Udp {
         return Err("TUIC packet response requires a UDP destination".into());
     }
@@ -434,7 +454,7 @@ pub fn encode_packet(
         return Err("TUIC packet payload is too large".into());
     }
     let address = encode_address(destination)?;
-    let mut output = Vec::with_capacity(10 + address.len() + payload.len());
+    let mut output = BytesMut::with_capacity(10 + address.len() + payload.len());
     output.put_u8(VERSION);
     output.put_u8(PACKET);
     output.put_u16(association);
@@ -444,7 +464,7 @@ pub fn encode_packet(
     output.put_u16(payload.len() as u16);
     output.extend_from_slice(&address);
     output.extend_from_slice(payload);
-    Ok(output)
+    Ok(output.freeze())
 }
 
 /// Encode one TUIC PACKET message, splitting it at the negotiated QUIC
@@ -591,7 +611,7 @@ pub async fn exchange_udp(
     password: &str,
     destination: &Destination,
     payload: &[u8],
-) -> Result<(Destination, Vec<u8>), String> {
+) -> Result<(Destination, Bytes), String> {
     if destination.network != zero_core::Network::Udp {
         return Err("TUIC packet exchange requires a UDP destination".into());
     }
@@ -602,7 +622,7 @@ pub async fn exchange_udp(
     for attempt in 0..2 {
         let (key, pooled) = pooled(addrs, tls, uuid, password).await?;
         match packet_on(&pooled, destination, payload).await {
-            Ok(response) => return Ok(response),
+            Ok((destination, response)) => return Ok((destination, response)),
             Err((error, retry)) => {
                 if retry && attempt == 0 {
                     crate::quic_pool::evict(&key, &pooled);
@@ -630,7 +650,7 @@ async fn packet_on(
     pooled: &std::sync::Arc<crate::quic_pool::Pooled>,
     destination: &Destination,
     payload: &[u8],
-) -> Result<(Destination, Vec<u8>), (String, bool)> {
+) -> Result<(Destination, Bytes), (String, bool)> {
     let connection = &pooled.connection;
     let max_datagram = connection.max_datagram_size().ok_or_else(|| {
         (
@@ -959,7 +979,7 @@ mod tests {
         let fragment = decode_packet_fragment(&encoded).unwrap();
         assert_eq!((fragment.association, fragment.packet), (7, 9));
         assert_eq!(fragment.destination, Some(destination));
-        assert_eq!(fragment.payload, b"query");
+        assert_eq!(&fragment.payload[..], b"query");
     }
 
     #[test]
@@ -973,7 +993,7 @@ mod tests {
             .expect("a lone fragment completes immediately");
         assert_eq!((association, packet), (7, 9));
         assert_eq!(decoded, destination);
-        assert_eq!(payload, b"query");
+        assert_eq!(&payload[..], b"query");
         // The fast path must not leave reassembly state behind.
         assert!(state.is_empty());
     }
@@ -998,7 +1018,7 @@ mod tests {
             {
                 assert_eq!((association, packet), (7, 9));
                 assert_eq!(decoded, destination);
-                assert_eq!(actual, payload);
+                assert_eq!(&actual[..], payload);
             }
         }
         assert_eq!(reassembler.received_count, reassembler.fragment_total);
@@ -1030,7 +1050,7 @@ mod tests {
         assert_eq!(done.len(), 2);
         assert!(state.is_empty(), "completed packets must be released");
         let first = done.iter().find(|p| p.1 == 9).unwrap();
-        assert_eq!(first.3, payload);
+        assert_eq!(&first.3[..], payload);
 
         // Starting fragments of many packets cannot grow the state unbounded.
         for id in 0..(MAX_REASSEMBLIES as u16 + 10) {

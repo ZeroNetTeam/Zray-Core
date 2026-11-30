@@ -480,8 +480,9 @@ pub enum QuicCongestion {
     ForceBrutal,
 }
 
-/// Xray's `finalmask.quicParams`. Every field unset means "as before".
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Xray's `finalmask.quicParams`. Every field unset means "as before", except
+/// `chrome_parrot`, which defaults on (see its field).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuicParams {
     pub congestion: QuicCongestion,
     /// Bytes per second the client may send at under brutal; 0 = unlimited
@@ -497,6 +498,31 @@ pub struct QuicParams {
     pub keep_alive_secs: Option<u32>,
     pub disable_mtu_discovery: bool,
     pub max_incoming_streams: Option<u32>,
+    /// Start the QUIC handshake from Chrome's parameters (windows, stream
+    /// limits, idle timeout, MTU). On by default, as in sing-box 1.14: the
+    /// Initial carries them in clear and a DPI that fingerprints QUIC by
+    /// them otherwise recognises a proxy. Windows this config names still
+    /// win. Off leaves quinn's own numbers.
+    pub chrome_parrot: bool,
+}
+
+impl Default for QuicParams {
+    fn default() -> Self {
+        Self {
+            congestion: QuicCongestion::default(),
+            up_bytes_per_sec: 0,
+            down_bytes_per_sec: 0,
+            init_stream_window: None,
+            max_stream_window: None,
+            init_connection_window: None,
+            max_connection_window: None,
+            max_idle_secs: None,
+            keep_alive_secs: None,
+            disable_mtu_discovery: false,
+            max_incoming_streams: None,
+            chrome_parrot: true,
+        }
+    }
 }
 
 /// Shaping for a flow-timeout policy: keep an idle carrier from looking

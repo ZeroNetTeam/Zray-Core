@@ -1035,6 +1035,7 @@ mod tests {
                         tier: 1,
                         sig_url: None,
                         mirrors: Vec::new(),
+                        urls: Vec::new(),
                     },
                     FeedSource {
                         id: "two".into(),
@@ -1042,6 +1043,7 @@ mod tests {
                         tier: 2,
                         sig_url: None,
                         mirrors: Vec::new(),
+                        urls: Vec::new(),
                     },
                 ],
                 want_alive: 3,
@@ -1117,6 +1119,7 @@ mod tests {
                         tier: 1,
                         sig_url: None,
                         mirrors: Vec::new(),
+                        urls: Vec::new(),
                     },
                     FeedSource {
                         id: "two".into(),
@@ -1124,6 +1127,7 @@ mod tests {
                         tier: 2,
                         sig_url: None,
                         mirrors: Vec::new(),
+                        urls: Vec::new(),
                     },
                 ],
                 want_alive: 1,

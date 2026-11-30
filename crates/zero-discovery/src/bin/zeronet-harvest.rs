@@ -768,6 +768,7 @@ async fn crawl_github(
                 tier: 1,
                 sig_url: None,
                 mirrors: Vec::new(),
+                urls: Vec::new(),
             };
             async move {
                 fetch_feed(&source, None, Duration::from_secs(60))
@@ -895,6 +896,7 @@ async fn read_channel(name: &str, since: Option<u64>, min_pages: usize) -> Optio
             tier: 1,
             sig_url: None,
             mirrors: Vec::new(),
+            urls: Vec::new(),
         };
         let Some(page) = fetch_feed(&source, None, Duration::from_secs(20))
             .await

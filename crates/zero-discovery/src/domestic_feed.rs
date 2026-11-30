@@ -65,6 +65,7 @@ pub fn source() -> FeedSource {
         tier: 0,
         sig_url: Some(format!("{PRIMARY}.sig")),
         mirrors: vec![MIRROR.into()],
+        urls: Vec::new(),
     }
 }
 

@@ -377,7 +377,7 @@ mod tests {
     }
 
     /// The answers measured from Tehran on 2026-09-28, trimmed.
-    fn tehran() -> Vec<Measured> {
+    fn iran_fixed_line() -> Vec<Measured> {
         vec![
             // Honest: the services' real addresses; two Google names share one.
             measured(
@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn picks_the_relaying_resolver_and_rejects_the_broken_one() {
-        let state = choose(tehran());
+        let state = choose(iran_fixed_line());
         assert_eq!(state.chosen, Some(ip("193.186.32.32")));
         assert_eq!(state.relay, vec![ip("132.243.209.113")]);
         assert_eq!(
@@ -441,13 +441,13 @@ mod tests {
 
     #[test]
     fn one_company_sharing_an_address_is_not_a_relay() {
-        let honest = &tehran()[0];
+        let honest = &iran_fixed_line()[0];
         assert!(relay_addresses(&honest.answers).is_empty());
     }
 
     #[test]
     fn with_no_relay_anywhere_nothing_is_chosen() {
-        let mut measured = tehran();
+        let mut measured = iran_fixed_line();
         measured.remove(1);
         let state = choose(measured);
         assert_eq!(state.chosen, None);
@@ -563,7 +563,7 @@ mod tests {
         ]);
         assert_eq!(few.chosen, Some(ip("193.186.32.32")));
         // The Tehran measurements: Shecan answered honestly, so it is passed over.
-        assert_eq!(choose(tehran()).chosen, Some(ip("193.186.32.32")));
+        assert_eq!(choose(iran_fixed_line()).chosen, Some(ip("193.186.32.32")));
     }
 
     #[test]

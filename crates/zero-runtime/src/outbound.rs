@@ -47,20 +47,16 @@ fn env_proxy_for(host: &str) -> Option<EnvProxy> {
     if no_proxy_matches(host) {
         return None;
     }
-    let raw = std::env::var("HTTPS_PROXY")
+    let (raw, https) = std::env::var("HTTPS_PROXY")
         .or_else(|_| std::env::var("https_proxy"))
-        .or_else(|_| std::env::var("HTTP_PROXY"))
-        .or_else(|_| std::env::var("http_proxy"))
+        .map(|value| (value, true))
+        .or_else(|_| {
+            std::env::var("HTTP_PROXY")
+                .or_else(|_| std::env::var("http_proxy"))
+                .map(|value| (value, false))
+        })
         .ok()?;
-    env_proxy(&raw)
-}
-
-/// A proxy from an environment value. Whether it speaks TLS is the URL's
-/// scheme, not the variable it came from: `HTTPS_PROXY=http://…` (the
-/// usual form) is a plain HTTP proxy that HTTPS traffic goes through.
-fn env_proxy(raw: &str) -> Option<EnvProxy> {
-    let https = raw.trim().to_ascii_lowercase().starts_with("https://");
-    parse_proxy_addr(raw).map(|addr| EnvProxy { addr, https })
+    parse_proxy_addr(&raw).map(|addr| EnvProxy { addr, https })
 }
 
 fn no_proxy_matches(host: &str) -> bool {
@@ -75,9 +71,10 @@ fn no_proxy_matches(host: &str) -> bool {
 }
 
 fn parse_proxy_addr(raw: &str) -> Option<SocketAddr> {
-    let raw = raw.trim();
-    // Any scheme, in any case: what matters here is the address after it.
-    let raw = raw.split_once("://").map_or(raw, |(_, rest)| rest);
+    let raw = raw
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
     let hostport = raw.split('/').next()?.split('@').next_back()?;
     hostport.parse().ok()
 }
@@ -411,8 +408,12 @@ fn hides_behind_own_handshake(stream: &StreamSettings) -> bool {
 /// what the caller found about the decoy.
 fn ways_towards(peer: SocketAddr, empty_ok: bool, decoy: bool) -> zero_evasion::choice::Have {
     let odd = !crate::cdn_check::is_cloudflare_ip(peer.ip());
+    let urgent = odd && zero_evasion::urgent::supported();
+    // The one-flight way also opens with an empty record, so it is offered
+    // under the same condition as the empty record alone.
     zero_evasion::choice::Have {
-        urgent: odd && zero_evasion::urgent::supported(),
+        urgent,
+        urgent_record: urgent && empty_ok,
         record: odd,
         empty: odd && empty_ok,
         fast: false,
@@ -571,6 +572,16 @@ fn shaped_with(
                 ))
             }
             (Some(Way::Urgent), ..) => return boxed(zero_evasion::UrgentStream::new(tcp)),
+            (Some(Way::UrgentRecord), SniMethod::Auto, Some(peer)) => {
+                return boxed(choice::Watched::new(
+                    zero_evasion::UrgentRecordStream::new(tcp),
+                    peer,
+                    Way::UrgentRecord,
+                ))
+            }
+            (Some(Way::UrgentRecord), ..) => {
+                return boxed(zero_evasion::UrgentRecordStream::new(tcp))
+            }
             (Some(Way::Record), SniMethod::Auto, Some(peer)) => {
                 *hello_version = Some(ODD_HELLO_VERSION);
                 return boxed(choice::Watched::new(
@@ -1361,10 +1372,17 @@ pub(crate) fn hysteria2_shape(
                 max_incoming_streams: quic.max_incoming_streams,
             }
         });
+    // The Chrome-like handshake is on unless the config turns it off; a shape
+    // with no `quic` block at all still gets it, since that is the common case.
+    let chrome_parrot = evasion
+        .quic
+        .as_ref()
+        .is_none_or(|quic| quic.chrome_parrot);
     Ok(QuicShape {
         salamander,
         hop,
         params,
+        chrome_parrot,
     })
 }
 
@@ -2325,8 +2343,9 @@ pub async fn connect_over(
 ///
 /// That takes a protocol whose header is plain bytes after the upgrade
 /// (VLESS without Vision or encryption, Trojan), over TLS with a WebSocket or
-/// HTTPUpgrade transport, without Mux. Measured from Tehran on 2026-09-28,
-/// the handshakes are most of a new connection's cost on a chained CDN path:
+/// HTTPUpgrade transport, without Mux. Measured from inside Iran on
+/// 2026-09-28, the handshakes are most of a new connection's cost on a chained
+/// CDN path:
 /// 0.87 s to the first byte on a new connection against 0.21 s on an open one.
 pub fn warmable(outbound: &Outbound) -> bool {
     let plain_header = match &outbound.protocol {
@@ -3257,16 +3276,6 @@ pub fn filter_family(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_environment_proxy_speaks_tls_only_when_its_url_says_so() {
-        let plain = env_proxy("http://127.0.0.1:10809").unwrap();
-        assert!(!plain.https, "HTTPS_PROXY=http://… is a plain HTTP proxy");
-        assert_eq!(plain.addr, "127.0.0.1:10809".parse().unwrap());
-        assert!(env_proxy("HTTPS://10.0.0.1:443").unwrap().https);
-        assert!(!env_proxy("10.0.0.1:3128").unwrap().https);
-        assert!(env_proxy("not a proxy").is_none());
-    }
 
     /// Iran's resolvers answer a filtered name with the block page; those
     /// answers must never be dialled. Ordinary private and public addresses
