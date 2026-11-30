@@ -1374,10 +1374,7 @@ pub(crate) fn hysteria2_shape(
         });
     // The Chrome-like handshake is on unless the config turns it off; a shape
     // with no `quic` block at all still gets it, since that is the common case.
-    let chrome_parrot = evasion
-        .quic
-        .as_ref()
-        .is_none_or(|quic| quic.chrome_parrot);
+    let chrome_parrot = evasion.quic.as_ref().is_none_or(|quic| quic.chrome_parrot);
     Ok(QuicShape {
         salamander,
         hop,

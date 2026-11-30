@@ -140,7 +140,10 @@ impl QuicShape {
     ) -> (TransportConfig, Option<CongestionHandle>) {
         let params = &self.params;
         let mut config = if self.chrome_parrot {
-            crate::relay::quic_transport_chrome(params.max_idle.unwrap_or(idle), params.keep_alive.or(keep_alive))
+            crate::relay::quic_transport_chrome(
+                params.max_idle.unwrap_or(idle),
+                params.keep_alive.or(keep_alive),
+            )
         } else {
             crate::relay::quic_transport(
                 params.max_idle.unwrap_or(idle),

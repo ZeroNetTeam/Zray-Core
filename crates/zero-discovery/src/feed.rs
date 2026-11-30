@@ -613,7 +613,8 @@ mod tests {
             ["https://raw.example/m.txt", "https://cdn.example/m.txt"]
         );
         // A source from before `urls` existed still has its one address.
-        let old: FeedSource = serde_json::from_str(r#"{"id":"x","url":"https://a.example/f"}"#).unwrap();
+        let old: FeedSource =
+            serde_json::from_str(r#"{"id":"x","url":"https://a.example/f"}"#).unwrap();
         assert_eq!(old.addresses(), ["https://a.example/f"]);
         // Anything that is not http(s) is not an address to fetch.
         let noisy: FeedSource = serde_json::from_str(

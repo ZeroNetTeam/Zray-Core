@@ -61,7 +61,10 @@ mod other {
         }
     }
 
-    pub fn reply_socket(_from: SocketAddr, _mark: Option<u32>) -> io::Result<UdpSocket> {
+    pub fn reply_socket(
+        _from: SocketAddr,
+        _mark: Option<u32>,
+    ) -> io::Result<tokio::net::UdpSocket> {
         unsupported()
     }
 }
