@@ -272,7 +272,12 @@ impl Fingerprint {
             "android" => Fingerprint::Android,
             "random" => Fingerprint::Random,
             "randomized" => Fingerprint::Randomized,
-            "" | "none" | "unshaped" => Fingerprint::Unshaped,
+            // Xray treats an empty fingerprint as Chrome (`GetFingerprint("")`),
+            // and a config that simply omits the key must not fall back to the
+            // unshaped Rust hello: for REALITY that is rejected outright, and
+            // for TLS it is the most blockable shape on the wire.
+            "" => Fingerprint::Chrome,
+            "none" | "unshaped" | "unsafe" | "hellogolang" => Fingerprint::Unshaped,
             name if XRAY_PROFILE_NAMES.contains(&name) => Fingerprint::Named(Arc::from(normalized)),
             _ => return None,
         })
@@ -1063,6 +1068,9 @@ pub struct FinalRule {
     /// How long a blocked connection is held before it is dropped, as a
     /// range in seconds, so a prober learns nothing from the timing.
     pub block_delay_secs: (u32, u32),
+    /// Bytes to send to the client before closing a blocked connection
+    /// (`firewall[].reply`; Xray's `http` form is a bodiless 403).
+    pub reply: Option<std::sync::Arc<[u8]>>,
 }
 
 impl FinalRule {
@@ -1096,6 +1104,34 @@ impl DirectPolicy {
         self.final_rules
             .iter()
             .find(|rule| rule.matches(network, ip, port))
+    }
+
+    /// The reply to send when every candidate address is blocked and the
+    /// first blocking rule carries one. `None` means no address qualified, or
+    /// a blocking rule without a reply decided first.
+    pub fn blocked_reply(
+        &self,
+        network: zero_core::Network,
+        addrs: &[std::net::SocketAddr],
+    ) -> Option<std::sync::Arc<[u8]>> {
+        if addrs.is_empty() || self.final_rules.is_empty() {
+            return None;
+        }
+        let mut reply = None;
+        for addr in addrs {
+            match self.decide(network, addr.ip(), addr.port()) {
+                Some(rule) if !rule.allow => match &rule.reply {
+                    Some(bytes) => {
+                        reply.get_or_insert_with(|| bytes.clone());
+                    }
+                    // A rule that blocks silently decides this address; no
+                    // other rule's reply may be sent in its place.
+                    None => return None,
+                },
+                _ => return None,
+            }
+        }
+        reply
     }
 }
 
@@ -1215,6 +1251,12 @@ pub enum OutboundProtocol {
     /// A SOCKS5 upstream: a local Tor, Orbot or Psiphon client, or any other
     /// SOCKS5 server. TCP only.
     Socks(SocksConfig),
+    /// Psiphon (and its Aether distribution), both of which expose a local
+    /// SOCKS5/HTTP listener while their own tunnel runs. This outbound finds
+    /// that listener and carries TCP through it; the tunnel itself stays the
+    /// user's Psiphon/Aether process, exactly as the reference Android client
+    /// runs it. `port` absent means "probe the usual local ports".
+    Psiphon(PsiphonConfig),
     /// The Tor network, through the embedded Arti client (needs a build with
     /// the `tor` feature; without it connections fail with a message saying so).
     /// TCP only. It has no endpoint of its own: the circuit's far end is the
@@ -1259,6 +1301,7 @@ impl OutboundProtocol {
             OutboundProtocol::AnyTls(_) => "anytls",
             OutboundProtocol::Socks(k) if k.http => "http",
             OutboundProtocol::Socks(_) => "socks",
+            OutboundProtocol::Psiphon(_) => "psiphon",
             OutboundProtocol::Tor(_) => "tor",
             OutboundProtocol::MasterDns(_) => "masterdns",
             OutboundProtocol::Tide(_) => "zerov1",
@@ -1279,6 +1322,7 @@ impl OutboundProtocol {
                 | OutboundProtocol::Vmess(_)
                 | OutboundProtocol::AnyTls(_)
                 | OutboundProtocol::Socks(_)
+                | OutboundProtocol::Psiphon(_)
                 | OutboundProtocol::Tor(_)
                 | OutboundProtocol::MasterDns(_)
                 | OutboundProtocol::Tide(_)
@@ -1470,6 +1514,22 @@ pub struct SocksConfig {
     /// outbound), not a SOCKS5 one. Everything else about it is the same: a
     /// TCP-only upstream that resolves names itself.
     pub http: bool,
+}
+
+/// A local Psiphon/Aether listener.
+///
+/// Both distribute the same engine and both expose a local SOCKS5 proxy (some
+/// builds also expose HTTP on another port). This outbound does not speak
+/// Psiphon's own protocols; it finds that listener and forwards TCP through
+/// it, which is what every desktop client does when chaining through Psiphon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PsiphonConfig {
+    /// Where the client listens. Loopback in every normal deployment.
+    pub address: Address,
+    /// The SOCKS5 port. `None` probes the ports Psiphon, Aether and common
+    /// clients use, in order, and remembers the first that answers.
+    pub port: Option<u16>,
+    pub auth: Option<SocksCredential>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2052,6 +2112,7 @@ impl Outbound {
                 | OutboundProtocol::Shadowsocks(_)
                 | OutboundProtocol::AnyTls(_)
                 | OutboundProtocol::Socks(_)
+                | OutboundProtocol::Psiphon(_)
         ) && !self.mux.enabled
             && matches!(
                 self.stream.transport,
@@ -2280,6 +2341,22 @@ impl Outbound {
                         self.tag
                     ));
                 }
+            }
+        }
+
+        if let OutboundProtocol::Psiphon(psiphon) = &self.protocol {
+            if psiphon.port == Some(0) {
+                return Err(format!("outbound {}: Psiphon port must be 1-65535", self.tag));
+            }
+            if psiphon
+                .auth
+                .as_ref()
+                .is_some_and(|auth| auth.username.is_empty() || auth.password.is_empty())
+            {
+                return Err(format!(
+                    "outbound {}: Psiphon needs both a user name and a password",
+                    self.tag
+                ));
             }
         }
 
@@ -2586,6 +2663,7 @@ impl Outbound {
             OutboundProtocol::Shadowsocks(s) => s.port = port,
             OutboundProtocol::Vmess(v) => v.port = port,
             OutboundProtocol::AnyTls(a) => a.port = port,
+            OutboundProtocol::Psiphon(p) => p.port = Some(port),
             _ => return false,
         }
         true
@@ -2600,6 +2678,9 @@ impl Outbound {
             OutboundProtocol::Vmess(v) => Some((v.address.clone(), v.port)),
             OutboundProtocol::AnyTls(a) => Some((a.address.clone(), a.port)),
             OutboundProtocol::Socks(k) => Some((k.address.clone(), k.port)),
+            // Without an explicit port this is a local listener found at dial
+            // time; the conventional port is only a display value.
+            OutboundProtocol::Psiphon(p) => Some((p.address.clone(), p.port.unwrap_or(1080))),
             OutboundProtocol::Tide(t) => Some((t.address.clone(), t.port)),
             OutboundProtocol::Hysteria2(h) => Some((h.address.clone(), h.port)),
             OutboundProtocol::Tuic(t) => Some((t.address.clone(), t.port)),

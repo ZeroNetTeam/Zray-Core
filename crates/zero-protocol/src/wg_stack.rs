@@ -421,14 +421,23 @@ static SHARED: std::sync::LazyLock<StdMutex<Vec<(SocketAddr, WgStackParams, WgSt
 /// The running tunnel to `peer` with `params`, started if there is none (or
 /// the last one shut down).
 pub fn shared(peer: SocketAddr, params: WgStackParams) -> Result<WgStack, String> {
+    shared_owned(peer, params).map(|(stack, _)| stack)
+}
+
+/// [`shared`], also reporting whether this call started the tunnel.
+///
+/// A caller that merely borrowed someone else's tunnel must never release it
+/// on failure: the peer keeps one handshake, so tearing a shared device down
+/// while another outbound uses it makes both sessions reset each other.
+pub fn shared_owned(peer: SocketAddr, params: WgStackParams) -> Result<(WgStack, bool), String> {
     let mut tunnels = lock(&SHARED);
     tunnels.retain(|(_, _, stack)| stack.is_alive());
     if let Some((_, _, stack)) = tunnels.iter().find(|(p, q, _)| *p == peer && *q == params) {
-        return Ok(stack.clone());
+        return Ok((stack.clone(), false));
     }
     let stack = WgStack::start(peer, params.clone())?;
     tunnels.push((peer, params, stack.clone()));
-    Ok(stack)
+    Ok((stack, true))
 }
 
 /// Stop sharing the tunnel to `peer` with `params`. Its driver ends once the

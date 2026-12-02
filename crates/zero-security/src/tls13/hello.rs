@@ -122,6 +122,9 @@ pub struct HelloParams {
     pub session_id: [u8; 32],
     /// Include the optional X25519MLKEM768 key share.
     pub hybrid_kem: bool,
+    /// Emit Chrome 155's version-specific fields (post-quantum signature
+    /// algorithms and the `trust_anchors` extension) instead of Chrome 133's.
+    pub chrome_155: bool,
     /// The `legacy_version` field: 0x0303 as every TLS 1.3 client writes it.
     /// Another 0x03xx value is read the same by servers, which take the
     /// field as "TLS 1.2 or later", and unrecognised by a filter that picks
@@ -137,6 +140,7 @@ impl HelloParams {
             fingerprint: FingerprintProfile::Chrome,
             session_id: [0u8; 32],
             hybrid_kem: false,
+            chrome_155: true,
             legacy_version: 0x0303,
         }
     }
@@ -370,11 +374,20 @@ pub fn build(params: &HelloParams) -> (Vec<u8>, ClientKeypair) {
         &[0x01, 0x00, 0x00, 0x00, 0x00],
     ));
 
-    // signature_algorithms.
+    // signature_algorithms. Chrome 155 put the post-quantum pair ahead of
+    // the classic list (and a GREASE value before them); 133 did not.
     {
-        let mut body = Vec::with_capacity(2 + SIGNATURE_ALGORITHMS.len() * 2);
-        put_u16(&mut body, (SIGNATURE_ALGORITHMS.len() * 2) as u16);
-        for a in &SIGNATURE_ALGORITHMS {
+        let algorithms: &[u16] = if chrome && params.chrome_155 {
+            &[
+                GREASE, 0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805,
+                0x0501, 0x0806, 0x0601,
+            ]
+        } else {
+            &SIGNATURE_ALGORITHMS
+        };
+        let mut body = Vec::with_capacity(2 + algorithms.len() * 2);
+        put_u16(&mut body, (algorithms.len() * 2) as u16);
+        for a in algorithms {
             put_u16(&mut body, *a);
         }
         middle.push(extension(ext::SIGNATURE_ALGORITHMS, &body));
@@ -443,6 +456,15 @@ pub fn build(params: &HelloParams) -> (Vec<u8>, ClientKeypair) {
             ));
         }
         middle.push(ech_grease());
+        if params.chrome_155 {
+            // Chrome 155 sends its built-in root SPKIs so the server can
+            // compress the certificate against them. The bytes are the
+            // profile's own list; the handshake never acts on the answer.
+            middle.push(extension(
+                0xca34,
+                crate::utls_profiles::CHROME_155_TRUST_ANCHORS,
+            ));
+        }
         middle.shuffle(&mut rand::rngs::OsRng);
     }
 
@@ -615,16 +637,55 @@ mod tests {
     fn chrome_hybrid() -> Vec<u8> {
         let mut p = HelloParams::new("www.example.com");
         p.hybrid_kem = true;
+        p.chrome_155 = false;
         build(&p).0
     }
 
-    /// The Chrome hello carries exactly the extensions of the uTLS Chrome 133
-    /// profile — the shape an Xray REALITY client sends — each with the body
-    /// length the profile records.
+    fn chrome_155_hybrid() -> Vec<u8> {
+        let mut p = HelloParams::new("www.example.com");
+        p.hybrid_kem = true;
+        build(&p).0
+    }
+
     #[test]
-    fn the_chrome_hello_has_the_extensions_of_the_chrome_133_profile() {
+    fn the_chrome_155_hello_carries_the_newer_fields() {
         use crate::utls_profiles::profile_for_fingerprint;
-        let profile = profile_for_fingerprint("chrome").expect("chrome profile");
+        let profile = profile_for_fingerprint("hellochrome_155").expect("chrome 155 profile");
+        let normal = |kind: u16| if is_grease(kind) { GREASE } else { kind };
+        let found = extensions(&chrome_155_hybrid());
+        let mut got: Vec<u16> = found.iter().map(|(kind, _)| normal(*kind)).collect();
+        let mut want: Vec<u16> = profile
+            .extensions
+            .iter()
+            .map(|e| normal(e.extension_type))
+            .collect();
+        got.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(got, want, "same extensions as Chrome 155");
+        let anchors = found
+            .iter()
+            .find(|(kind, _)| *kind == 0xca34)
+            .expect("trust_anchors");
+        assert_eq!(anchors.1, crate::utls_profiles::CHROME_155_TRUST_ANCHORS);
+        let sigalgs = found
+            .iter()
+            .find(|(kind, _)| *kind == ext::SIGNATURE_ALGORITHMS)
+            .expect("signature_algorithms");
+        let ids: Vec<u16> = sigalgs.1[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        assert_eq!(ids.len(), 12);
+        assert_eq!(ids[1], 0x0904, "post-quantum first after GREASE");
+    }
+
+    /// The explicit Chrome 133 alias carries exactly the extensions of the
+    /// uTLS Chrome 133 profile, each with the body length the profile records.
+    /// (`chrome` now selects the 155 shape; see the profile corpus.)
+    #[test]
+    fn the_chrome_133_hello_has_the_extensions_of_that_profile() {
+        use crate::utls_profiles::profile_for_fingerprint;
+        let profile = profile_for_fingerprint("hellochrome_133").expect("chrome 133 profile");
         let normal = |kind: u16| if is_grease(kind) { GREASE } else { kind };
 
         let found = extensions(&chrome_hybrid());

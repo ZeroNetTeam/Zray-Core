@@ -132,6 +132,9 @@ fn parse_link_inner(link: &str) -> Result<ShareLink, String> {
         // `socks5h` is curl's spelling for "let the proxy resolve names",
         // which is the only way this outbound works.
         "socks" | "socks5" | "socks5h" => parse_socks(rest),
+        // Aether is a Psiphon distribution; both expose the same local
+        // SOCKS5 listener, so both schemes name the same outbound.
+        "psiphon" | "aether" => parse_psiphon(rest),
         "masterdns" => parse_masterdns(rest),
         // `tor://#name`: Tor with its defaults. Bridges do not fit a link
         // sensibly (they carry spaces and certificates), so they live in JSON.
@@ -589,6 +592,87 @@ fn parse_socks(rest: &str) -> Result<ShareLink, String> {
     })
 }
 
+/// `psiphon://`, `psiphon://1080`, `psiphon://127.0.0.1:1080#name`, or
+/// `psiphon://user:pass@127.0.0.1:1080#name` (and the same with `aether://`).
+///
+/// An empty authority is the normal form: Psiphon and Aether choose their
+/// local SOCKS port at start-up, so the link says "find it" and the runtime
+/// probes the usual ports. A named port pins it.
+fn parse_psiphon(rest: &str) -> Result<ShareLink, String> {
+    let (body, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority, query) = body.split_once('?').unwrap_or((body, ""));
+    let mut port = None;
+    let mut userinfo = None;
+    let mut host = "127.0.0.1";
+    let authority = authority.trim_end_matches('/');
+    let host_part = match authority.rsplit_once('@') {
+        Some((user, host)) => {
+            userinfo = Some(user);
+            host
+        }
+        None => authority,
+    };
+    if !host_part.is_empty() {
+        if let Ok(number) = host_part.parse::<u16>() {
+            if number == 0 {
+                return Err("Psiphon link port must be 1-65535".into());
+            }
+            port = Some(number);
+        } else if let Some((parsed_host, parsed_port)) =
+            zero_core::address::split_host_port(host_part)
+        {
+            if parsed_port == 0 {
+                return Err("Psiphon link port must be 1-65535".into());
+            }
+            host = parsed_host;
+            port = Some(parsed_port);
+        } else {
+            host = host_part;
+        }
+    }
+    for pair in query.split('&') {
+        if let Some((key, value)) = pair.split_once('=') {
+            if key.eq_ignore_ascii_case("port") {
+                let value: u16 = decode(value)
+                    .parse()
+                    .map_err(|_| "Psiphon link port is invalid".to_string())?;
+                if value == 0 {
+                    return Err("Psiphon link port must be 1-65535".into());
+                }
+                port = Some(value);
+            }
+        }
+    }
+    let auth = match userinfo.filter(|user| !user.is_empty()) {
+        None => None,
+        Some(user) => {
+            let (username, password) = user
+                .split_once(':')
+                .ok_or_else(|| "Psiphon link credential must be user:password".to_string())?;
+            Some(SocksCredential {
+                username: decode(username).into(),
+                password: decode(password).into(),
+            })
+        }
+    };
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Psiphon(PsiphonConfig {
+            address: Address::parse_host(host),
+            port,
+            auth,
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(fragment),
+        outbound,
+    })
+}
+
 /// Resolvers given as `ip` or `ip:port` (`[v6]:port`), 53 when no port is named.
 fn parse_resolver(text: &str) -> Option<std::net::SocketAddr> {
     let text = text.trim();
@@ -782,6 +866,29 @@ fn parse_direct(rest: &str) -> Result<ShareLink, String> {
     })
 }
 
+/// Certificate pins a QUIC carrier's link can name, as SHA-256 of the leaf or
+/// a chain certificate. Hysteria writes `pinSHA256`, TUIC and Juicity write
+/// `pinned_certchain_sha256`; all three are hex and may list several hashes
+/// separated by commas or semicolons.
+fn link_cert_pins(query: &BTreeMap<String, String>) -> Vec<[u8; 32]> {
+    let text = query
+        .get("pinSHA256")
+        .or_else(|| query.get("pinned_certchain_sha256"))
+        .or_else(|| query.get("pinnedPeerCertSha256"))
+        .or_else(|| query.get("pin_sha256"));
+    let Some(text) = text else {
+        return Vec::new();
+    };
+    text.split([',', ';', ' '])
+        .filter_map(|entry| {
+            let entry = entry.trim().trim_start_matches("sha256/");
+            let bytes = crate::xray_json::parse_hex(entry).ok()?;
+            let bytes: [u8; 32] = bytes.try_into().ok()?;
+            Some(bytes)
+        })
+        .collect()
+}
+
 fn parse_hysteria2(rest: &str) -> Result<ShareLink, String> {
     let p = split_link(rest)?;
     if p.credential.is_empty() {
@@ -801,7 +908,7 @@ fn parse_hysteria2(rest: &str) -> Result<ShareLink, String> {
             allow_insecure: link_insecure(&p.query),
             ech: None,
             trusted_roots: Vec::new(),
-            pinned_cert_sha256: Vec::new(),
+            pinned_cert_sha256: link_cert_pins(&p.query),
             verify_names: Vec::new(),
             key_log_file: None,
         });
@@ -848,7 +955,7 @@ fn parse_tuic(rest: &str) -> Result<ShareLink, String> {
             allow_insecure: link_insecure(&p.query),
             ech: None,
             trusted_roots: Vec::new(),
-            pinned_cert_sha256: Vec::new(),
+            pinned_cert_sha256: link_cert_pins(&p.query),
             verify_names: Vec::new(),
             key_log_file: None,
         });
@@ -877,9 +984,10 @@ fn parse_tuic(rest: &str) -> Result<ShareLink, String> {
 /// Juicity's own share link. The credential is `uuid:password`, exactly like
 /// TUIC; the carrier is certificate TLS over QUIC with ALPN `h3`. The
 /// `congestion_control` hint is accepted and ignored (the QUIC stack picks the
-/// controller), and `pinned_certchain_sha256` is accepted and ignored because
-/// this client verifies the ordinary certificate chain rather than a pinned
-/// hash. `allow_insecure=1` is honoured like on every other TLS carrier.
+/// controller). `pinned_certchain_sha256` pins the chain by hash, which is how
+/// a Juicity deployment with a self-signed certificate is reached without
+/// disabling verification. `allow_insecure=1` is honoured like on every other
+/// TLS carrier.
 fn parse_juicity(rest: &str) -> Result<ShareLink, String> {
     let p = split_link(rest)?;
     let (uuid_text, password) = p
@@ -903,7 +1011,7 @@ fn parse_juicity(rest: &str) -> Result<ShareLink, String> {
             allow_insecure: link_insecure(&p.query),
             ech: None,
             trusted_roots: Vec::new(),
-            pinned_cert_sha256: Vec::new(),
+            pinned_cert_sha256: link_cert_pins(&p.query),
             verify_names: Vec::new(),
             key_log_file: None,
         });
@@ -1134,8 +1242,16 @@ fn build_stream(q: &BTreeMap<String, String>, host: &str) -> Result<StreamSettin
                 trusted_roots: Vec::new(),
                 verify_names: Vec::new(),
                 key_log_file: None,
-                pinned_cert_sha256: crate::xray_json::parse_cert_pins(get("pcs"))
-                    .map_err(|error| format!("pcs: {error}"))?,
+                pinned_cert_sha256: {
+                    let mut pins = crate::xray_json::parse_cert_pins(get("pcs"))
+                        .map_err(|error| format!("pcs: {error}"))?;
+                    for pin in link_cert_pins(q) {
+                        if !pins.contains(&pin) {
+                            pins.push(pin);
+                        }
+                    }
+                    pins
+                },
             })
         }
         "reality" => {
@@ -2629,5 +2745,31 @@ mod tests {
         assert_ne!(format!("{a:?}"), format!("{b:?}"));
         // The value itself never shows in the debug form.
         assert!(!format!("{a:?}").contains("sesame"));
+    }
+    #[test]
+    fn psiphon_and_aether_links_name_a_local_listener() {
+        let link = parse_link("psiphon://#Aether").unwrap();
+        assert_eq!(link.remark, "Aether");
+        match &link.outbound.protocol {
+            OutboundProtocol::Psiphon(p) => {
+                assert_eq!(p.address.to_string(), "127.0.0.1");
+                assert_eq!(p.port, None);
+                assert!(p.auth.is_none());
+            }
+            other => panic!("expected psiphon, got {other:?}"),
+        }
+
+        let pinned = parse_link("aether://user:pass@127.0.0.1:1080#A").unwrap();
+        match &pinned.outbound.protocol {
+            OutboundProtocol::Psiphon(p) => {
+                assert_eq!(p.port, Some(1080));
+                let auth = p.auth.as_ref().expect("credential");
+                assert_eq!(&*auth.username, "user");
+                assert_eq!(&*auth.password, "pass");
+            }
+            other => panic!("expected psiphon, got {other:?}"),
+        }
+        assert!(parse_link("psiphon://1080").is_ok());
+        assert!(parse_link("psiphon://0").is_err());
     }
 }
