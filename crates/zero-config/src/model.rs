@@ -176,6 +176,9 @@ pub struct TlsConfig {
     /// Xray's `allowInsecure`: accept any certificate. Set only by a link or
     /// config that asks for it, never by default.
     pub allow_insecure: bool,
+    /// Xray's `useSystemCA`: also trust the operating system's roots. Off by
+    /// default so a deployment behaves the same on every machine.
+    pub use_system_ca: bool,
     /// Explicit ECH configuration and the inner SNI to encrypt. The outer
     /// public name is carried by the ECHConfigList itself.
     pub ech: Option<EchConfig>,

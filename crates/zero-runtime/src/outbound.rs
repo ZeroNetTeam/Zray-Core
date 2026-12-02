@@ -684,6 +684,7 @@ pub(crate) fn tls_params(stream: &StreamSettings, fallback_host: &str) -> Option
             let mut p = TlsParams::new(sni)
                 .with_profile(profile)
                 .with_insecure(t.allow_insecure)
+                .with_system_ca(t.use_system_ca)
                 .with_pinned_certs(t.pinned_cert_sha256.clone())
                 .with_verify_names(t.verify_names.iter().map(|name| name.to_string()).collect());
             if let Some(path) = &t.key_log_file {

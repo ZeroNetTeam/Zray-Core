@@ -4107,7 +4107,6 @@ fn parse_stream(v: &Value, path: &str, out: &mut ParseOutput) -> R<StreamSetting
                 "echForceQuery",
                 "echSockopt",
                 "ocspStapling",
-                "useSystemCA",
                 "buildChain",
                 "oneTimeLoading",
             ] {
@@ -4123,6 +4122,10 @@ fn parse_stream(v: &Value, path: &str, out: &mut ParseOutput) -> R<StreamSetting
             }
             let allow_insecure = t
                 .and_then(|t| t.get("allowInsecure"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let use_system_ca = t
+                .and_then(|t| t.get("useSystemCA"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let ech = parse_ech_config(t, path)?;
@@ -4142,6 +4145,7 @@ fn parse_stream(v: &Value, path: &str, out: &mut ParseOutput) -> R<StreamSetting
                 format!("{path}.streamSettings.tlsSettings.pinnedPeerCertSha256: {error}")
             })?;
             Security::Tls(TlsConfig {
+                use_system_ca,
                 trusted_roots,
                 pinned_cert_sha256,
                 verify_names: match t.and_then(|t| t.get("verifyPeerCertByName")) {
