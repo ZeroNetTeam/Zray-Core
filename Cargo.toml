@@ -59,7 +59,7 @@ zero-psiphon = { path = "crates/zero-psiphon", version = "0.1.0" }
 
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "net", "io-util", "macros", "time", "sync", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "aws-lc-rs", "tls12", "logging"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "aws-lc-rs", "std", "tls12", "logging", "zlib"] }
+rustls = { version = "0.23.47", default-features = false, features = ["ring", "aws-lc-rs", "std", "tls12", "logging", "zlib"] }
 rustls-pki-types = "1"
 ring = "0.17"
 webpki-roots = "1.0.10"
@@ -128,7 +128,7 @@ brotli-decompressor = { version = "5", default-features = false, features = ["st
 zeroize = "1"
 # The embedded Psiphon client needs SSH with legacy RSA host-key support.
 russh = { version = "0.65.0", default-features = false, features = ["ring", "rsa"] }
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "zeroize"] }
 
 # Optimised for size: on the SOCKS/TLS path the time goes into the crypto
 # (hand-written assembly in ring/aws-lc) and the kernel, and the benchmark in
@@ -156,6 +156,8 @@ opt-level = 3
 # vendored so the ClientHello can carry another legacy version. See
 # vendor/rustls/PATCHES.md.
 rustls = { path = "vendor/rustls" }
+# BoringTun still requires X25519 2.x; keep its API on the fixed 5.x backend.
+x25519-dalek = { path = "vendor/x25519-dalek" }
 # TUN userspace stack with local fixes for per-connection memory: duplicate
 # sockets from retransmitted SYNs and orphaned connections held for two
 # hours. See vendor/netstack-smoltcp/PATCHES.md.

@@ -18,6 +18,7 @@ cargo-fuzz = true
 # all -- let alone build the code that ships.
 [patch.crates-io]
 rustls = { path = "../vendor/rustls" }
+x25519-dalek = { path = "../vendor/x25519-dalek" }
 netstack-smoltcp = { path = "../vendor/netstack-smoltcp" }
 
 [dependencies]

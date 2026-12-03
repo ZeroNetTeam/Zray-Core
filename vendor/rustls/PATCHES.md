@@ -1,4 +1,4 @@
-# Local patch to the shaped-rustls fork of rustls 0.23.40
+# Shaped rustls, rebased on upstream rustls 0.23.47
 
 This directory is the `rustls` crate of the shaping fork
 (https://github.com/aimalygin/shaped-rustls, revision
@@ -8,7 +8,13 @@ test data, and wired in through `[patch.crates-io]` in the workspace
 `Cargo.toml` (and in `fuzz/Cargo.toml`, which is a workspace of its own).
 The manifest is the fork's with the workspace dependencies written out.
 
-Two changes:
+The vendored source now incorporates the upstream 0.23.40 → 0.23.47
+changes, including the TLS security fixes. The ClientHello customization
+passes the connection protocol to upstream version and cipher-suite checks,
+and records the actual configured offer in upstream's ClientHello state.
+The two Zray additions below are retained.
+
+Local shaping additions:
 
 1. **`ClientHelloPlan::with_legacy_version(u16)`.** The `legacy_version` field
    of the ClientHello is always written as 0x0303. With the setting, the plan
@@ -31,5 +37,5 @@ Two changes:
    settings, ahead of the client's own Finished (so it is part of the
    transcript). A server that did not take it up sees no change.
 
-Everything else is the fork as pinned. To move to a newer revision, copy its
-`rustls/` directory over this one and apply the change above again.
+To upgrade again, use the corresponding unmodified upstream version as the
+merge base and verify both shaped and ordinary handshakes.

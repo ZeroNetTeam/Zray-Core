@@ -11,7 +11,6 @@ use super::client_hello::ClientHelloPaddingMode;
 #[cfg(feature = "tls12")]
 use super::tls12;
 use super::{ResolvesClientCert, Tls12Resumption};
-use crate::SupportedCipherSuite;
 #[cfg(feature = "logging")]
 use crate::bs_debug;
 use crate::check::inappropriate_handshake_message;
@@ -19,8 +18,8 @@ use crate::client::client_conn::ClientConnectionData;
 use crate::client::common::ClientHelloDetails;
 use crate::client::ech::EchState;
 use crate::client::{
-    ClientConfig, ClientHelloContext, ClientHelloPlan, EchMode, EchStatus, FinalizesClientHello,
-    tls13,
+    tls13, ClientConfig, ClientHelloContext, ClientHelloPlan, EchMode, EchStatus,
+    FinalizesClientHello,
 };
 use crate::common_state::{CommonState, HandshakeKind, Protocol, State};
 use crate::conn::ConnectionRandoms;
@@ -37,9 +36,10 @@ use crate::msgs::codec::{Codec, Reader};
 use crate::msgs::enums::{Compression, ExtensionType, NamedGroup};
 use crate::msgs::handshake::{
     CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
-    ClientSessionTicket, EncryptedClientHello, HandshakeMessagePayload, HandshakePayload,
-    HelloRetryRequest, KeyShareEntry, ProtocolName, PskKeyExchangeModes, Random, ServerNamePayload,
-    SessionId, SupportedEcPointFormats, SupportedProtocolVersions, TransportParameters,
+    ClientSessionTicket, ClientTicketRequest, EncryptedClientHello, HandshakeMessagePayload,
+    HandshakePayload, HelloRetryRequest, KeyShareEntry, ProtocolName, PskKeyExchangeModes, Random,
+    ServerNamePayload, SessionId, SupportedEcPointFormats, SupportedProtocolVersions,
+    TransportParameters,
 };
 use crate::msgs::message::{Message, MessagePayload};
 use crate::msgs::persist;
@@ -47,6 +47,7 @@ use crate::sync::Arc;
 use crate::tls13::key_schedule::KeyScheduleEarly;
 use crate::verify::ServerCertVerifier;
 use crate::versions;
+use crate::SupportedCipherSuite;
 
 pub(super) type NextState<'a> = Box<dyn State<ClientConnectionData> + 'a>;
 pub(super) type NextStateOrError<'a> = Result<NextState<'a>, Error>;
@@ -63,7 +64,6 @@ struct ExpectServerHello {
     //
     // If this is `None` then we do not support early data.
     early_data_key_schedule: Option<KeyScheduleEarly>,
-    offered_cipher_suites: Vec<CipherSuite>,
     offered_key_share: Option<tls13::OfferedKeyShares>,
     suite: Option<SupportedCipherSuite>,
     ech_state: Option<EchState>,
@@ -122,15 +122,14 @@ impl ClientHelloInput {
         let session_id = match session_id {
             Some(session_id) => session_id,
             None if cx.common.is_quic() => SessionId::empty(),
-            None if !config.supports_version(ProtocolVersion::TLSv1_3) => SessionId::empty(),
+            None if !config.supports_version(ProtocolVersion::TLSv1_3, cx.common.protocol) => {
+                SessionId::empty()
+            }
             None => SessionId::random(config.provider.secure_random)?,
         };
 
         let hello = ClientHelloDetails::new(
-            extra_exts
-                .protocols
-                .clone()
-                .unwrap_or_default(),
+            extra_exts.protocols.clone().unwrap_or_default(),
             crate::rand::random_u16(config.provider.secure_random)?,
         );
 
@@ -143,10 +142,12 @@ impl ClientHelloInput {
                     .copied()
                     .filter(|version| match version.version {
                         ProtocolVersion::TLSv1_2 => {
-                            !forbids_tls12 && config.supports_version(ProtocolVersion::TLSv1_2)
+                            !forbids_tls12
+                                && config
+                                    .supports_version(ProtocolVersion::TLSv1_2, cx.common.protocol)
                         }
                         ProtocolVersion::TLSv1_3 => {
-                            config.supports_version(ProtocolVersion::TLSv1_3)
+                            config.supports_version(ProtocolVersion::TLSv1_3, cx.common.protocol)
                         }
                         _ => false,
                     })
@@ -176,10 +177,7 @@ impl ClientHelloInput {
             .map(Random::from)
             .unwrap_or(Random::new(config.provider.secure_random)?);
 
-        let session_id = match plan
-            .as_ref()
-            .and_then(|plan| plan.session_id.as_ref())
-        {
+        let session_id = match plan.as_ref().and_then(|plan| plan.session_id.as_ref()) {
             Some(custom_session_id) => SessionId::from_bytes(custom_session_id.as_slice())
                 .map_err(|_| Error::General("invalid ClientHello session id".into()))?,
             None => session_id,
@@ -204,11 +202,7 @@ impl ClientHelloInput {
         cx: &mut ClientContext<'_>,
     ) -> NextStateOrError<'static> {
         let mut transcript_buffer = HandshakeHashBuffer::new();
-        if self
-            .config
-            .client_auth_cert_resolver
-            .has_certs()
-        {
+        if self.config.client_auth_cert_resolver.has_certs() {
             transcript_buffer.set_client_auth_enabled();
         }
 
@@ -216,11 +210,7 @@ impl ClientHelloInput {
             .plan
             .as_ref()
             .and_then(|plan| plan.supported_versions.as_ref())
-            .map(|versions| {
-                versions
-                    .as_slice()
-                    .contains(&ProtocolVersion::TLSv1_3)
-            })
+            .map(|versions| versions.as_slice().contains(&ProtocolVersion::TLSv1_3))
             .unwrap_or_else(|| self.config.needs_key_share());
 
         let key_share = if needs_key_share {
@@ -256,29 +246,31 @@ impl ClientHelloInput {
 
 fn default_supported_versions(
     config: &ClientConfig,
+    protocol: Protocol,
     forbids_tls12: bool,
 ) -> SupportedProtocolVersions {
     SupportedProtocolVersions::from_flags(
-        config.supports_version(ProtocolVersion::TLSv1_2) && !forbids_tls12,
-        config.supports_version(ProtocolVersion::TLSv1_3),
+        config.supports_version(ProtocolVersion::TLSv1_2, protocol) && !forbids_tls12,
+        config.supports_version(ProtocolVersion::TLSv1_3, protocol),
     )
 }
 
 fn planned_supported_versions(
     plan: Option<&ClientHelloPlan>,
     config: &ClientConfig,
+    protocol: Protocol,
     forbids_tls12: bool,
 ) -> Result<SupportedProtocolVersions, Error> {
     let Some(versions) = plan.and_then(|plan| plan.supported_versions.as_ref()) else {
-        return Ok(default_supported_versions(config, forbids_tls12));
+        return Ok(default_supported_versions(config, protocol, forbids_tls12));
     };
 
     for version in versions.as_slice() {
         let supported = match *version {
             ProtocolVersion::TLSv1_2 => {
-                !forbids_tls12 && config.supports_version(ProtocolVersion::TLSv1_2)
+                !forbids_tls12 && config.supports_version(ProtocolVersion::TLSv1_2, protocol)
             }
-            ProtocolVersion::TLSv1_3 => config.supports_version(ProtocolVersion::TLSv1_3),
+            ProtocolVersion::TLSv1_3 => config.supports_version(ProtocolVersion::TLSv1_3, protocol),
             _ => false,
         };
 
@@ -309,15 +301,11 @@ fn validate_cipher_suites(
             ));
         }
 
-        let supported = config
-            .provider
-            .cipher_suites
-            .iter()
-            .any(|candidate| {
-                candidate.suite() == *suite
-                    && candidate.usable_for_protocol(protocol)
-                    && supported_versions.any(|version| candidate.version().version == version)
-            });
+        let supported = config.provider.cipher_suites.iter().any(|candidate| {
+            candidate.suite() == *suite
+                && candidate.usable_for_protocol(protocol)
+                && supported_versions.any(|version| candidate.version().version == version)
+        });
 
         if !supported {
             return Err(Error::General(
@@ -335,14 +323,10 @@ fn validate_supported_groups(
     supported_versions: &SupportedProtocolVersions,
 ) -> Result<(), Error> {
     for group in groups {
-        let supported = config
-            .provider
-            .kx_groups
-            .iter()
-            .any(|candidate| {
-                candidate.name() == *group
-                    && supported_versions.any(|version| candidate.usable_for_version(version))
-            });
+        let supported = config.provider.kx_groups.iter().any(|candidate| {
+            candidate.name() == *group
+                && supported_versions.any(|version| candidate.usable_for_version(version))
+        });
 
         if !supported {
             return Err(Error::General(
@@ -358,9 +342,7 @@ fn validate_signature_algorithms(
     signature_algorithms: &[crate::SignatureScheme],
     config: &ClientConfig,
 ) -> Result<(), Error> {
-    let supported = config
-        .verifier
-        .supported_verify_schemes();
+    let supported = config.verifier.supported_verify_schemes();
 
     for algorithm in signature_algorithms {
         if !supported.contains(algorithm) {
@@ -480,6 +462,7 @@ fn apply_extension_plan(
                 hello.offered_cert_compression = false;
             }
             ExtensionType::SessionTicket => exts.session_ticket = None,
+            ExtensionType::TicketRequest => exts.ticket_request = None,
             ExtensionType::PreSharedKey => {
                 if exts.preshared_key_offer.is_some() {
                     return Err(Error::General(
@@ -576,20 +559,16 @@ fn add_exact_extension_payload(
         ));
     }
 
-    exts.exact_extensions
-        .push((extension_type, payload));
+    exts.exact_extensions.push((extension_type, payload));
     Ok(())
 }
 
 fn advertised_supported_versions_payload(
     versions: &[ProtocolVersion],
 ) -> Result<Payload<'static>, Error> {
-    let byte_len = versions
-        .len()
-        .checked_mul(2)
-        .ok_or_else(|| {
-            Error::General("ClientHello advertised supported versions are too large".into())
-        })?;
+    let byte_len = versions.len().checked_mul(2).ok_or_else(|| {
+        Error::General("ClientHello advertised supported versions are too large".into())
+    })?;
     let byte_len = u8::try_from(byte_len).map_err(|_| {
         Error::General("ClientHello advertised supported versions cannot exceed 254 bytes".into())
     })?;
@@ -602,12 +581,9 @@ fn advertised_supported_versions_payload(
 }
 
 fn advertised_supported_groups_payload(groups: &[NamedGroup]) -> Result<Payload<'static>, Error> {
-    let byte_len = groups
-        .len()
-        .checked_mul(2)
-        .ok_or_else(|| {
-            Error::General("ClientHello advertised supported groups are too large".into())
-        })?;
+    let byte_len = groups.len().checked_mul(2).ok_or_else(|| {
+        Error::General("ClientHello advertised supported groups are too large".into())
+    })?;
     let byte_len = u16::try_from(byte_len).map_err(|_| {
         Error::General("ClientHello advertised supported groups cannot exceed 65534 bytes".into())
     })?;
@@ -623,10 +599,7 @@ fn apply_advertised_supported_versions_plan(
     plan: Option<&ClientHelloPlan>,
     exts: &mut ClientExtensions<'_>,
 ) -> Result<(), Error> {
-    let Some(versions) = plan.and_then(|plan| {
-        plan.advertised_supported_versions
-            .as_ref()
-    }) else {
+    let Some(versions) = plan.and_then(|plan| plan.advertised_supported_versions.as_ref()) else {
         return Ok(());
     };
 
@@ -641,10 +614,7 @@ fn apply_advertised_supported_groups_plan(
     plan: Option<&ClientHelloPlan>,
     exts: &mut ClientExtensions<'_>,
 ) -> Result<(), Error> {
-    let Some(groups) = plan.and_then(|plan| {
-        plan.advertised_supported_groups
-            .as_ref()
-    }) else {
+    let Some(groups) = plan.and_then(|plan| plan.advertised_supported_groups.as_ref()) else {
         return Ok(());
     };
 
@@ -675,9 +645,7 @@ fn apply_exact_extension_plan(
         if matches!(
             extension_type,
             ExtensionType::EncryptedClientHelloOuterExtensions
-        ) && exts
-            .encrypted_client_hello_outer
-            .is_some()
+        ) && exts.encrypted_client_hello_outer.is_some()
         {
             return Err(Error::General(
                 "ClientHello exact encrypted_client_hello_outer conflicts with managed ECH".into(),
@@ -947,8 +915,12 @@ fn emit_client_hello_for_retry(
     // builder semantics.
     let forbids_tls12 = cx.common.is_quic() || ech_state.is_some();
 
-    let supported_versions =
-        planned_supported_versions(input.plan.as_ref(), config, forbids_tls12)?;
+    let supported_versions = planned_supported_versions(
+        input.plan.as_ref(),
+        config,
+        cx.common.protocol,
+        forbids_tls12,
+    )?;
 
     // should be unreachable thanks to config builder
     assert!(supported_versions.any(|_| true));
@@ -985,9 +957,7 @@ fn emit_client_hello_for_retry(
                     validate_signature_algorithms(signature_algorithms.as_slice(), config)?;
                     signature_algorithms.as_slice().to_vec()
                 }
-                None => config
-                    .verifier
-                    .supported_verify_schemes(),
+                None => config.verifier.supported_verify_schemes(),
             },
         ),
         extended_master_secret_request: Some(()),
@@ -995,6 +965,17 @@ fn emit_client_hello_for_retry(
         protocols: extra_exts.protocols.clone(),
         ..Default::default()
     });
+
+    if !config
+        .crypto_provider()
+        .cipher_suites
+        .iter()
+        .any(|cs| cs.tls13().is_some())
+    {
+        if let Some(schemes) = &mut exts.signature_schemes {
+            schemes.retain(|scheme| scheme.algorithm().is_some());
+        }
+    }
 
     match extra_exts.transport_parameters.clone() {
         Some(TransportParameters::Quic(v)) => exts.transport_parameters = Some(v),
@@ -1052,12 +1033,20 @@ fn emit_client_hello_for_retry(
             psk: false,
             psk_dhe: true,
         });
+
+        if let Some(ticket_req) = &config.send_ticket_request {
+            exts.ticket_request = Some(ClientTicketRequest {
+                new_session_count: ticket_req.new_session_count,
+                resumption_count: ticket_req.resumption_count,
+            });
+        }
     }
 
-    input.hello.offered_cert_compression = match input.plan.as_ref().and_then(|plan| {
-        plan.certificate_compression_algorithms
-            .as_ref()
-    }) {
+    input.hello.offered_cert_compression = match input
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.certificate_compression_algorithms.as_ref())
+    {
         Some(algorithms) => {
             validate_certificate_compression_algorithms(
                 algorithms.as_slice(),
@@ -1080,17 +1069,11 @@ fn emit_client_hello_for_retry(
         None => false,
     };
 
-    if config
-        .client_auth_cert_resolver
-        .only_raw_public_keys()
-    {
+    if config.client_auth_cert_resolver.only_raw_public_keys() {
         exts.client_certificate_types = Some(vec![CertificateType::RawPublicKey]);
     }
 
-    if config
-        .verifier
-        .requires_raw_public_keys()
-    {
+    if config.verifier.requires_raw_public_keys() {
         exts.server_certificate_types = Some(vec![CertificateType::RawPublicKey]);
     }
 
@@ -1224,9 +1207,7 @@ fn emit_client_hello_for_retry(
     };
 
     if let Some(order) = extension_order {
-        chp_payload
-            .extensions
-            .set_custom_order(order.emitted)?;
+        chp_payload.extensions.set_custom_order(order.emitted)?;
     }
 
     let ech_grease_config = input
@@ -1234,13 +1215,10 @@ fn emit_client_hello_for_retry(
         .as_ref()
         .and_then(|plan| plan.grease_ech.as_ref())
         .or_else(|| {
-            config
-                .ech_mode
-                .as_ref()
-                .and_then(|mode| match mode {
-                    EchMode::Grease(cfg) => Some(cfg),
-                    _ => None,
-                })
+            config.ech_mode.as_ref().and_then(|mode| match mode {
+                EchMode::Grease(cfg) => Some(cfg),
+                _ => None,
+            })
         });
     let ech_grease_ext = ech_grease_config.map(|cfg| {
         cfg.grease_ext(
@@ -1269,9 +1247,7 @@ fn emit_client_hello_for_retry(
             chp_payload = ech_state.ech_hello(chp_payload, retryreq, &tls13_session)?;
             cx.data.ech_status = EchStatus::Offered;
             // Store the ECH extension in case we need to carry it forward in a subsequent hello.
-            input.prev_ech_ext = chp_payload
-                .encrypted_client_hello
-                .clone();
+            input.prev_ech_ext = chp_payload.encrypted_client_hello.clone();
         }
         // If we haven't offered ECH, and have no ECH state, then consider whether to use GREASE
         // ECH.
@@ -1294,10 +1270,8 @@ fn emit_client_hello_for_retry(
     finalize_padding_plan(input.plan.as_ref(), &mut chp_payload)?;
 
     // Note what extensions we sent.
-    input.hello.sent_extensions = chp_payload
-        .extensions
-        .collect_used_with_raw();
-    let offered_cipher_suites = chp_payload.cipher_suites.clone();
+    input.hello.sent_extensions = chp_payload.extensions.collect_used_with_raw();
+    input.hello.offered_cipher_suites = chp_payload.cipher_suites.clone();
 
     let mut chp = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));
 
@@ -1344,11 +1318,7 @@ fn emit_client_hello_for_retry(
         None => ch,
     };
 
-    if let Some(capture) = input
-        .plan
-        .as_ref()
-        .and_then(|plan| plan.capture.as_ref())
-    {
+    if let Some(capture) = input.plan.as_ref().and_then(|plan| plan.capture.as_ref()) {
         let mut bytes = Vec::new();
         ch.payload.encode(&mut bytes);
         capture.capture_client_hello(&bytes)?;
@@ -1398,7 +1368,6 @@ fn emit_client_hello_for_retry(
         input,
         transcript_buffer,
         early_data_key_schedule,
-        offered_cipher_suites,
         offered_key_share: key_share,
         suite,
         ech_state,
@@ -1548,7 +1517,7 @@ fn prepare_resumption<'a>(
     let resuming = match resuming {
         Some(resuming) if !resuming.ticket().is_empty() => resuming,
         _ => {
-            if config.supports_version(ProtocolVersion::TLSv1_2)
+            if config.supports_version(ProtocolVersion::TLSv1_2, cx.common.protocol)
                 && config.resumption.tls12_resumption == Tls12Resumption::SessionIdOrTickets
             {
                 // If we don't have a ticket, request one.
@@ -1560,7 +1529,7 @@ fn prepare_resumption<'a>(
 
     let Some(tls13) = resuming.map(|csv| csv.tls13()) else {
         // TLS 1.2; send the ticket if we have support this protocol version
-        if config.supports_version(ProtocolVersion::TLSv1_2)
+        if config.supports_version(ProtocolVersion::TLSv1_2, cx.common.protocol)
             && config.resumption.tls12_resumption == Tls12Resumption::SessionIdOrTickets
         {
             exts.session_ticket = Some(ClientSessionTicket::Offer(Payload::new(resuming.ticket())));
@@ -1568,7 +1537,7 @@ fn prepare_resumption<'a>(
         return None; // TLS 1.2, so nothing to return here
     };
 
-    if !config.supports_version(ProtocolVersion::TLSv1_3) {
+    if !config.supports_version(ProtocolVersion::TLSv1_3, cx.common.protocol) {
         return None;
     }
 
@@ -1636,9 +1605,7 @@ pub(super) fn process_server_cert_type_extension(
 ) -> Result<Option<(ExtensionType, CertificateType)>, Error> {
     process_cert_type_extension(
         common,
-        config
-            .verifier
-            .requires_raw_public_keys(),
+        config.verifier.requires_raw_public_keys(),
         server_cert_extension.copied(),
         ExtensionType::ServerCertificateType,
     )
@@ -1651,9 +1618,7 @@ pub(super) fn process_client_cert_type_extension(
 ) -> Result<Option<(ExtensionType, CertificateType)>, Error> {
     process_cert_type_extension(
         common,
-        config
-            .client_auth_cert_resolver
-            .only_raw_public_keys(),
+        config.client_auth_cert_resolver.only_raw_public_keys(),
         client_cert_extension.copied(),
         ExtensionType::ClientCertificateType,
     )
@@ -1674,7 +1639,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
 
         use crate::ProtocolVersion::{TLSv1_2, TLSv1_3};
         let config = &self.input.config;
-        let tls13_supported = config.supports_version(TLSv1_3);
+        let tls13_supported = config.supports_version(TLSv1_3, cx.common.protocol);
 
         let server_version = if server_hello.legacy_version == TLSv1_2 {
             server_hello
@@ -1686,7 +1651,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
 
         let version = match server_version {
             TLSv1_3 if tls13_supported => TLSv1_3,
-            TLSv1_2 if config.supports_version(TLSv1_2) => {
+            TLSv1_2 if config.supports_version(TLSv1_2, cx.common.protocol) => {
                 if cx.data.early_data.is_enabled() && cx.common.early_traffic {
                     // The client must fail with a dedicated error code if the server
                     // responds with TLS 1.2 when offering 0-RTT.
@@ -1743,10 +1708,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
             process_alpn_protocol(
                 cx.common,
                 &self.input.hello.alpn_protocols,
-                server_hello
-                    .selected_protocol
-                    .as_ref()
-                    .map(|s| s.as_ref()),
+                server_hello.selected_protocol.as_ref().map(|s| s.as_ref()),
                 self.input.config.check_selected_alpn,
             )?;
         }
@@ -1762,26 +1724,18 @@ impl State<ClientConnectionData> for ExpectServerHello {
             }
         }
 
-        if !self
+        let Some(Some(suite)) = self
+            .input
+            .hello
             .offered_cipher_suites
             .contains(&server_hello.cipher_suite)
-        {
-            return Err({
-                cx.common.send_fatal_alert(
-                    AlertDescription::HandshakeFailure,
-                    PeerMisbehaved::SelectedUnofferedCipherSuite,
-                )
-            });
-        }
-
-        let suite = config
-            .find_cipher_suite(server_hello.cipher_suite)
-            .ok_or_else(|| {
-                cx.common.send_fatal_alert(
-                    AlertDescription::HandshakeFailure,
-                    PeerMisbehaved::SelectedUnofferedCipherSuite,
-                )
-            })?;
+            .then(|| config.find_cipher_suite(server_hello.cipher_suite, cx.common.protocol))
+        else {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::HandshakeFailure,
+                PeerMisbehaved::SelectedUnofferedCipherSuite,
+            ));
+        };
 
         if version != suite.version().version {
             return Err({
@@ -1809,9 +1763,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
         }
 
         // Start our handshake hash, and input the server-hello.
-        let mut transcript = self
-            .transcript_buffer
-            .start_hash(suite.hash_provider());
+        let mut transcript = self.transcript_buffer.start_hash(suite.hash_provider());
         transcript.add_message(&m);
 
         let randoms = ConnectionRandoms::new(self.input.random, server_hello.random);
@@ -1947,6 +1899,8 @@ impl ExpectServerHelloOrHelloRetryRequest {
         // Or asks us to use a ciphersuite we didn't offer.
         if !self
             .next
+            .input
+            .hello
             .offered_cipher_suites
             .contains(&hrr.cipher_suite)
         {
@@ -1958,7 +1912,7 @@ impl ExpectServerHelloOrHelloRetryRequest {
             });
         }
 
-        let Some(cs) = config.find_cipher_suite(hrr.cipher_suite) else {
+        let Some(cs) = config.find_cipher_suite(hrr.cipher_suite, cx.common.protocol) else {
             return Err({
                 cx.common.send_fatal_alert(
                     AlertDescription::IllegalParameter,
@@ -1982,26 +1936,21 @@ impl ExpectServerHelloOrHelloRetryRequest {
         cx.common.handshake_kind = Some(HandshakeKind::FullWithHelloRetryRequest);
 
         // If we offered ECH, we need to confirm that the server accepted it.
-        match (self.next.ech_state.as_ref(), cs.tls13()) {
-            // If the server did not confirm, then note the new ECH status but
-            // continue the handshake. We will abort with an ECH required error
-            // at the end.
-            (Some(ech_state), Some(tls13_cs))
-                if !ech_state.confirm_hrr_acceptance(hrr, tls13_cs, cx.common)? =>
-            {
-                cx.data.ech_status = EchStatus::Rejected
-            }
-            (Some(_), None) => {
+        if let Some(ech_state) = self.next.ech_state.as_mut() {
+            let Some(tls13_cs) = cs.tls13() else {
                 unreachable!("ECH state should only be set when TLS 1.3 was negotiated")
+            };
+
+            if !ech_state.confirm_hrr_acceptance(hrr, tls13_cs, cx.common)? {
+                // If the server did not confirm, then note the new ECH status but
+                // continue the handshake. We will abort with an ECH required error
+                // at the end.
+                cx.data.ech_status = EchStatus::Rejected;
             }
-            _ => {}
-        };
+        }
 
         // This is the draft19 change where the transcript became a tree
-        let transcript = self
-            .next
-            .transcript_buffer
-            .start_hash(cs.hash_provider());
+        let transcript = self.next.transcript_buffer.start_hash(cs.hash_provider());
         let mut transcript_buffer = transcript.into_hrr_buffer();
         transcript_buffer.add_message(&m);
 
@@ -2067,9 +2016,7 @@ impl State<ClientConnectionData> for ExpectServerHelloOrHelloRetryRequest {
             MessagePayload::Handshake {
                 parsed: HandshakeMessagePayload(HandshakePayload::ServerHello(..)),
                 ..
-            } => self
-                .into_expect_server_hello()
-                .handle(cx, m),
+            } => self.into_expect_server_hello().handle(cx, m),
             MessagePayload::Handshake {
                 parsed: HandshakeMessagePayload(HandshakePayload::HelloRetryRequest(..)),
                 ..
@@ -2160,9 +2107,7 @@ impl ClientSessionValue {
 
         if let Some(resuming) = &found {
             if cx.common.is_quic() {
-                cx.common.quic.params = resuming
-                    .tls13()
-                    .map(|v| v.quic_params());
+                cx.common.quic.params = resuming.tls13().map(|v| v.quic_params());
             }
         }
 
