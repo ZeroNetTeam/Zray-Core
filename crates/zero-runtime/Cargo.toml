@@ -14,6 +14,7 @@ panel = ["dep:qrcode"]
 # tree and, while running, tens of MiB. Without it a `tor` outbound parses and
 # validates but every connection fails with a message saying so.
 tor = ["dep:zero-tor"]
+psiphon = ["dep:zero-psiphon"]
 
 [dependencies]
 zero-core = { workspace = true }
@@ -28,6 +29,7 @@ zero-evasion = { workspace = true }
 zero-observatory = { workspace = true }
 zero-tun = { workspace = true }
 zero-tor = { workspace = true, optional = true }
+zero-psiphon = { workspace = true, optional = true }
 zero-masterdns = { workspace = true }
 # Inbound TLS configurations are compiled once per generation and cached.
 rustls = { workspace = true }
@@ -54,6 +56,7 @@ url = { workspace = true }
 qrcode = { version = "0.14", default-features = false, optional = true }
 
 [dev-dependencies]
+zero-psiphon = { workspace = true, features = ["test-util"] }
 # The WireGuard inbound test derives public keys for its client peers.
 x25519-dalek = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "net", "time", "test-util"] }

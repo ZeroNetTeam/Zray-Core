@@ -434,6 +434,7 @@ pub fn build_config_with_assets(
         }
     };
     let mut outbounds = Vec::with_capacity(request.links.len());
+    let mut chain_carriers = Vec::new();
     // Where `geosite.dat`/`geoip.dat` and the cached domestic-SNI list live,
     // resolved once: the request's own path if it named one, else the host's.
     // Used below for the decoy names and later for managed geodata.
@@ -450,14 +451,51 @@ pub fn build_config_with_assets(
         .map(crate::domestic_feed::cached)
         .unwrap_or_default();
     let domestic_extra: Vec<&str> = domestic_names.iter().map(String::as_str).collect();
-    for (index, link) in request.links.iter().enumerate() {
-        let link = with_warp_order(link.trim(), warp_order);
-        let parsed =
-            zero_config::parse_link(&link).map_err(|error| format!("links[{index}]: {error}"))?;
+    for (index, raw_link) in request.links.iter().enumerate() {
+        let raw_link = raw_link.trim();
+        let chain_profile = if raw_link
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("chain"))
+        {
+            Some(
+                zero_config::share_link::parse_chain_profile(raw_link)
+                    .map_err(|error| format!("links[{index}]: {error}"))?,
+            )
+        } else {
+            None
+        };
+        let link = if chain_profile.is_some() {
+            std::borrow::Cow::Borrowed(raw_link)
+        } else {
+            with_warp_order(raw_link, warp_order)
+        };
+        let primary_link = chain_profile
+            .as_ref()
+            .map_or(link.as_ref(), |profile| profile.primary_link.as_str());
+        let parsed = zero_config::parse_link(primary_link)
+            .map_err(|error| format!("links[{index}]: {error}"))?;
         parsed
             .outbound
             .validate()
             .map_err(|error| format!("links[{index}]: {error}"))?;
+        if let Some(profile) = chain_profile {
+            let carrier_tag = format!("chain-carrier-{index}");
+            let mut primary = json!({
+                "link": parsed.link,
+                "streamSettings": {"sockopt": {"dialerProxy": carrier_tag}}
+            });
+            let mut carrier = json!({
+                "tag": carrier_tag,
+                "link": profile.carrier_link
+            });
+            if request.allow_insecure {
+                primary["allowInsecure"] = json!(true);
+                carrier["allowInsecure"] = json!(true);
+            }
+            outbounds.push(primary);
+            chain_carriers.push(carrier);
+            continue;
+        }
         // A link describes the server, not this network, so evasion is layered
         // on rather than folded into it. Fragmentation skips ECH/plaintext and
         // REALITY (see `fragmentable`); SNI spoofing rides any TLS/REALITY
@@ -705,6 +743,10 @@ pub fn build_config_with_assets(
     // links: one link under `auto` still expands into variants that need the
     // balancer to choose among.
     let proxy_count = outbounds.len();
+    // Carriers must not become exit candidates in the balancer. They follow
+    // every proxy outbound and have explicit tags, while the primary links
+    // above retain their usual `proxy`, `proxy-1`, ... order.
+    outbounds.extend(chain_carriers);
 
     // Resolved once above for the decoy names; reused here for managed
     // geodata.
@@ -1134,6 +1176,50 @@ mod tests {
             let http = inbounds.iter().find(|i| i["tag"] == "http-in").unwrap();
             assert!(http["settings"]["accounts"].is_null(), "{request}");
         }
+    }
+
+    #[test]
+    fn a_chain_profile_routes_its_exit_through_the_carrier() {
+        use base64::Engine as _;
+
+        let settings = json!({
+            "remoteServerListUrls": ["https://servers.example.test/list"],
+            "serverEntrySignaturePublicKey": base64::engine::general_purpose::STANDARD
+                .encode([7u8; 32])
+        });
+        let carrier_payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&settings).unwrap());
+        let carrier = format!("psiphon://profile/{carrier_payload}");
+        let primary =
+            "trojan://secret@exit.example.test:443?security=tls&sni=exit.example.test#exit";
+        let payload = json!({
+            "primaryLink": primary,
+            "carrierLink": carrier
+        });
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&payload).unwrap());
+        let link = format!("chain://profile/{encoded}#Trojan%20via%20Psiphon");
+
+        let config = build_config(&json!({"links": [link]})).unwrap();
+        let compiled = compile(&config);
+        let exit = compiled
+            .outbounds
+            .iter()
+            .find(|outbound| outbound.tag.as_ref() == "proxy")
+            .expect("chain exit");
+        assert_eq!(
+            exit.stream.sockopt.dialer_proxy.as_deref(),
+            Some("chain-carrier-0")
+        );
+        let carrier = compiled
+            .outbounds
+            .iter()
+            .find(|outbound| outbound.tag.as_ref() == "chain-carrier-0")
+            .expect("chain carrier");
+        assert!(matches!(
+            &carrier.protocol,
+            zero_config::OutboundProtocol::Psiphon(_)
+        ));
     }
 
     #[test]

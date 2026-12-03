@@ -1123,14 +1123,12 @@ impl DirectPolicy {
         let mut reply = None;
         for addr in addrs {
             match self.decide(network, addr.ip(), addr.port()) {
-                Some(rule) if !rule.allow => match &rule.reply {
-                    Some(bytes) => {
-                        reply.get_or_insert_with(|| bytes.clone());
-                    }
+                Some(rule) if !rule.allow => {
                     // A rule that blocks silently decides this address; no
                     // other rule's reply may be sent in its place.
-                    None => return None,
-                },
+                    let bytes = rule.reply.as_ref()?;
+                    reply.get_or_insert_with(|| bytes.clone());
+                }
                 _ => return None,
             }
         }
@@ -1519,20 +1517,161 @@ pub struct SocksConfig {
     pub http: bool,
 }
 
-/// A local Psiphon/Aether listener.
-///
-/// Both distribute the same engine and both expose a local SOCKS5 proxy (some
-/// builds also expose HTTP on another port). This outbound does not speak
-/// Psiphon's own protocols; it finds that listener and forwards TCP through
-/// it, which is what every desktop client does when chaining through Psiphon.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Native Psiphon tunnel settings. Signed server entries stay as JSON text so
+/// fields added by newer servers survive config round-trips.
+#[derive(Clone, PartialEq, Eq)]
 pub struct PsiphonConfig {
-    /// Where the client listens. Loopback in every normal deployment.
-    pub address: Address,
-    /// The SOCKS5 port. `None` probes the ports Psiphon, Aether and common
-    /// clients use, in order, and remembers the first that answers.
-    pub port: Option<u16>,
-    pub auth: Option<SocksCredential>,
+    pub server_entries: Box<str>,
+    pub server_entry_signature_public_key: Option<Box<str>>,
+    pub remote_server_list_urls: Vec<Box<str>>,
+    pub egress_region: Option<Box<str>>,
+    pub protocols: Vec<Box<str>>,
+    pub upstream_proxy_url: Option<Box<str>>,
+    pub tactics: bool,
+    pub tactics_url: Option<Box<str>>,
+    pub establish_timeout_seconds: u64,
+    pub establish_concurrency: u8,
+    pub tunnel_pool_size: u8,
+    pub max_channels: u32,
+    pub keepalive_interval_seconds: u64,
+    pub propagation_channel_id: Option<Box<str>>,
+    pub sponsor_id: Option<Box<str>>,
+    pub client_version: Option<Box<str>>,
+    pub client_platform: Option<Box<str>>,
+}
+impl std::fmt::Debug for PsiphonConfig {
+    /// Keep entry secrets, credentials, and token-bearing URLs out of logs.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PsiphonConfig")
+            .field("server_entries", &"<redacted>")
+            .field(
+                "server_entry_signature_public_key",
+                &self
+                    .server_entry_signature_public_key
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .field(
+                "remote_server_list_url_count",
+                &self.remote_server_list_urls.len(),
+            )
+            .field("egress_region", &self.egress_region)
+            .field("protocols", &self.protocols)
+            .field(
+                "upstream_proxy_url",
+                &self.upstream_proxy_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field("tactics", &self.tactics)
+            .field(
+                "tactics_url",
+                &self.tactics_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field("establish_timeout_seconds", &self.establish_timeout_seconds)
+            .field("establish_concurrency", &self.establish_concurrency)
+            .field("tunnel_pool_size", &self.tunnel_pool_size)
+            .field("max_channels", &self.max_channels)
+            .field(
+                "keepalive_interval_seconds",
+                &self.keepalive_interval_seconds,
+            )
+            .field("propagation_channel_id", &self.propagation_channel_id)
+            .field("sponsor_id", &self.sponsor_id)
+            .field("client_version", &self.client_version)
+            .field("client_platform", &self.client_platform)
+            .finish()
+    }
+}
+
+impl Default for PsiphonConfig {
+    fn default() -> Self {
+        Self {
+            server_entries: "[]".into(),
+            server_entry_signature_public_key: None,
+            remote_server_list_urls: Vec::new(),
+            egress_region: None,
+            protocols: Vec::new(),
+            upstream_proxy_url: None,
+            tactics: false,
+            tactics_url: None,
+            establish_timeout_seconds: 20,
+            establish_concurrency: 3,
+            tunnel_pool_size: 1,
+            max_channels: 128,
+            keepalive_interval_seconds: 25,
+            propagation_channel_id: None,
+            sponsor_id: None,
+            client_version: None,
+            client_platform: None,
+        }
+    }
+}
+
+impl PsiphonConfig {
+    /// Convert the UI/config model to the engine's snake-case settings object.
+    /// The engine parses the complete JSON entries, retaining unknown fields.
+    pub fn to_settings(&self) -> serde_json::Value {
+        let mut settings = serde_json::Map::new();
+        if let Ok(entries) = serde_json::from_str::<serde_json::Value>(&self.server_entries) {
+            settings.insert("server_entries".into(), entries);
+        }
+        let string = |value: &str| serde_json::Value::String(value.to_owned());
+        if let Some(key) = &self.server_entry_signature_public_key {
+            settings.insert("server_entry_signature_public_key".into(), string(key));
+        }
+        if !self.remote_server_list_urls.is_empty() {
+            settings.insert(
+                "remote_server_list_urls".into(),
+                serde_json::Value::Array(
+                    self.remote_server_list_urls
+                        .iter()
+                        .map(|url| string(url))
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(region) = &self.egress_region {
+            settings.insert("egress_region".into(), string(region));
+        }
+        if !self.protocols.is_empty() {
+            settings.insert(
+                "protocols".into(),
+                serde_json::Value::Array(self.protocols.iter().map(|name| string(name)).collect()),
+            );
+        }
+        if let Some(url) = &self.upstream_proxy_url {
+            settings.insert("upstream_proxy_url".into(), string(url));
+        }
+        settings.insert("tactics".into(), self.tactics.into());
+        if let Some(url) = &self.tactics_url {
+            settings.insert("tactics_url".into(), string(url));
+        }
+        settings.insert(
+            "establish_timeout_seconds".into(),
+            self.establish_timeout_seconds.into(),
+        );
+        settings.insert(
+            "establish_concurrency".into(),
+            self.establish_concurrency.into(),
+        );
+        settings.insert("tunnel_pool_size".into(), self.tunnel_pool_size.into());
+        settings.insert("max_channels".into(), self.max_channels.into());
+        settings.insert(
+            "keepalive_interval_seconds".into(),
+            self.keepalive_interval_seconds.into(),
+        );
+        for (key, value) in [
+            ("propagation_channel_id", &self.propagation_channel_id),
+            ("sponsor_id", &self.sponsor_id),
+            ("client_version", &self.client_version),
+            ("client_platform", &self.client_platform),
+        ] {
+            if let Some(value) = value {
+                settings.insert(key.into(), string(value));
+            }
+        }
+        serde_json::Value::Object(settings)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2115,7 +2254,6 @@ impl Outbound {
                 | OutboundProtocol::Shadowsocks(_)
                 | OutboundProtocol::AnyTls(_)
                 | OutboundProtocol::Socks(_)
-                | OutboundProtocol::Psiphon(_)
         ) && !self.mux.enabled
             && matches!(
                 self.stream.transport,
@@ -2348,16 +2486,90 @@ impl Outbound {
         }
 
         if let OutboundProtocol::Psiphon(psiphon) = &self.protocol {
-            if psiphon.port == Some(0) {
-                return Err(format!("outbound {}: Psiphon port must be 1-65535", self.tag));
+            let entries: serde_json::Value = serde_json::from_str(&psiphon.server_entries)
+                .map_err(|error| {
+                    format!(
+                        "outbound {}: invalid Psiphon server entries: {error}",
+                        self.tag
+                    )
+                })?;
+            let entry_count = match &entries {
+                serde_json::Value::Object(_) => 1,
+                serde_json::Value::Array(entries)
+                    if entries.iter().all(serde_json::Value::is_object) =>
+                {
+                    entries.len()
+                }
+                _ => {
+                    return Err(format!(
+                        "outbound {}: Psiphon server entries must be an object or an array of objects",
+                        self.tag
+                    ));
+                }
+            };
+            if entry_count == 0 && psiphon.remote_server_list_urls.is_empty() {
+                return Err(format!(
+                    "outbound {}: Psiphon needs server entries or a signed remote server list",
+                    self.tag
+                ));
             }
-            if psiphon
-                .auth
-                .as_ref()
-                .is_some_and(|auth| auth.username.is_empty() || auth.password.is_empty())
+            if !psiphon.remote_server_list_urls.is_empty()
+                && psiphon.server_entry_signature_public_key.is_none()
             {
                 return Err(format!(
-                    "outbound {}: Psiphon needs both a user name and a password",
+                    "outbound {}: remote Psiphon server lists need a signing public key",
+                    self.tag
+                ));
+            }
+            if !(1..=600).contains(&psiphon.establish_timeout_seconds)
+                || !(1..=8).contains(&psiphon.establish_concurrency)
+                || !(1..=32).contains(&psiphon.tunnel_pool_size)
+                || !(1..=4096).contains(&psiphon.max_channels)
+                || psiphon.keepalive_interval_seconds > 3600
+            {
+                return Err(format!(
+                    "outbound {}: Psiphon timeout, concurrency, pool, channel, or keepalive setting is out of range",
+                    self.tag
+                ));
+            }
+            for url in psiphon
+                .remote_server_list_urls
+                .iter()
+                .chain(psiphon.tactics_url.iter())
+            {
+                let parsed = url::Url::parse(url).map_err(|error| {
+                    format!(
+                        "outbound {}: invalid Psiphon URL {url:?}: {error}",
+                        self.tag
+                    )
+                })?;
+                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                    return Err(format!(
+                        "outbound {}: Psiphon remote URLs must use HTTP(S) and include a host",
+                        self.tag
+                    ));
+                }
+            }
+            if let Some(proxy) = psiphon.upstream_proxy_url.as_deref() {
+                let parsed = url::Url::parse(proxy).map_err(|error| {
+                    format!(
+                        "outbound {}: invalid Psiphon upstream proxy URL: {error}",
+                        self.tag
+                    )
+                })?;
+                if !matches!(parsed.scheme(), "http" | "socks5" | "socks5h")
+                    || parsed.host_str().is_none()
+                    || parsed.port_or_known_default().is_none()
+                {
+                    return Err(format!(
+                        "outbound {}: Psiphon upstream proxy must be HTTP or SOCKS5 with a port",
+                        self.tag
+                    ));
+                }
+            }
+            if psiphon.protocols.iter().any(|name| name.trim().is_empty()) {
+                return Err(format!(
+                    "outbound {}: Psiphon protocol names must not be empty",
                     self.tag
                 ));
             }
@@ -2666,7 +2878,6 @@ impl Outbound {
             OutboundProtocol::Shadowsocks(s) => s.port = port,
             OutboundProtocol::Vmess(v) => v.port = port,
             OutboundProtocol::AnyTls(a) => a.port = port,
-            OutboundProtocol::Psiphon(p) => p.port = Some(port),
             _ => return false,
         }
         true
@@ -2681,9 +2892,6 @@ impl Outbound {
             OutboundProtocol::Vmess(v) => Some((v.address.clone(), v.port)),
             OutboundProtocol::AnyTls(a) => Some((a.address.clone(), a.port)),
             OutboundProtocol::Socks(k) => Some((k.address.clone(), k.port)),
-            // Without an explicit port this is a local listener found at dial
-            // time; the conventional port is only a display value.
-            OutboundProtocol::Psiphon(p) => Some((p.address.clone(), p.port.unwrap_or(1080))),
             OutboundProtocol::Tide(t) => Some((t.address.clone(), t.port)),
             OutboundProtocol::Hysteria2(h) => Some((h.address.clone(), h.port)),
             OutboundProtocol::Tuic(t) => Some((t.address.clone(), t.port)),

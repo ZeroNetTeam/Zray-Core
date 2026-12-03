@@ -1573,6 +1573,15 @@ fn parse_outbound(v: &Value, idx: usize, out: &mut ParseOutput) -> R<Outbound> {
         if v.get("protocol").is_some() {
             return Err(format!("{path} sets both `link` and `protocol`"));
         }
+        if link
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("chain"))
+        {
+            return Err(format!(
+                "{path}.link is a chain profile; pass it through the profile builder so its carrier is included"
+            ));
+        }
+
         let parsed = crate::share_link::parse_link(link)
             .map_err(|error| format!("{path}.link is not a usable share link: {error}"))?;
         let mut outbound = parsed.outbound;
@@ -1914,10 +1923,11 @@ fn parse_direct_policy(settings: Option<&Value>, path: &str) -> R<Option<Arc<Dir
             }
             // `delay` is the current name; `blockDelay` is the deprecated one.
             let delay = rule.get("delay").filter(|value| !value.is_null());
-            let block_delay_secs = match delay.or_else(|| rule.get("blockDelay").filter(|value| !value.is_null())) {
-                None => (30, 90),
-                Some(value) => parse_secs_range(value, 0, &format!("{here}.delay"))?,
-            };
+            let block_delay_secs =
+                match delay.or_else(|| rule.get("blockDelay").filter(|value| !value.is_null())) {
+                    None => (30, 90),
+                    Some(value) => parse_secs_range(value, 0, &format!("{here}.delay"))?,
+                };
             let reply = if allow {
                 None
             } else {
@@ -2334,50 +2344,130 @@ fn parse_upstream(settings: Option<&Value>, path: &str, http: bool) -> R<Outboun
 /// `port` is optional, because Psiphon picks its SOCKS port at start-up. Both
 /// the flat shape and Xray's `servers[0]`/`users[0]` shape are accepted so a
 /// hand-written config and a generated one look the same to the parser.
-fn parse_psiphon(settings: Option<&Value>, path: &str) -> R<OutboundProtocol> {
-    let settings = settings.unwrap_or(&Value::Null);
-    let server = settings
-        .get("servers")
-        .and_then(Value::as_array)
-        .and_then(|servers| servers.first())
-        .unwrap_or(settings);
-    let address = server
-        .get("address")
-        .and_then(Value::as_str)
-        .filter(|address| !address.is_empty())
-        .unwrap_or("127.0.0.1");
-    let port = match server.get("port") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(
-            value
+pub(crate) fn parse_psiphon(settings: Option<&Value>, path: &str) -> R<OutboundProtocol> {
+    let settings = settings.ok_or_else(|| format!("{path}.settings is required for psiphon"))?;
+
+    let entries = match settings.get("serverEntries") {
+        None | Some(Value::Null) => "[]".to_owned(),
+        Some(Value::String(text)) => {
+            let value: Value = serde_json::from_str(text)
+                .map_err(|error| format!("{path}.settings.serverEntries: {error}"))?;
+            match value {
+                Value::Object(_) => text.clone(),
+                Value::Array(items) if items.iter().all(Value::is_object) => text.clone(),
+                _ => {
+                    return Err(format!(
+                        "{path}.settings.serverEntries must be an object or an array of objects"
+                    ));
+                }
+            }
+        }
+        Some(Value::Object(_)) => {
+            serde_json::to_string(settings.get("serverEntries").expect("value was matched"))
+                .map_err(|error| format!("{path}.settings.serverEntries: {error}"))?
+        }
+        Some(Value::Array(items)) if items.iter().all(Value::is_object) => {
+            serde_json::to_string(settings.get("serverEntries").expect("value was matched"))
+                .map_err(|error| format!("{path}.settings.serverEntries: {error}"))?
+        }
+        Some(_) => {
+            return Err(format!(
+                "{path}.settings.serverEntries must be an object or an array of objects"
+            ));
+        }
+    };
+
+    let text = |key: &str| -> R<Option<Box<str>>> {
+        match settings.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) if !value.is_empty() => Ok(Some(value.clone().into())),
+            Some(Value::String(_)) => Ok(None),
+            Some(_) => Err(format!("{path}.settings.{key} must be a string")),
+        }
+    };
+    let string_list = |key: &str| -> R<Vec<Box<str>>> {
+        match settings.get(key) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::String(value)) if !value.is_empty() => Ok(vec![value.clone().into()]),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(Box::from)
+                        .ok_or_else(|| format!("{path}.settings.{key} entries must be strings"))
+                })
+                .collect(),
+            Some(_) => Err(format!(
+                "{path}.settings.{key} must be a string or an array of strings"
+            )),
+        }
+    };
+    let number = |key: &str, default: u64, min: u64, max: u64| -> R<u64> {
+        match settings.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(value) => value
                 .as_u64()
-                .filter(|port| *port > 0 && *port <= u16::MAX as u64)
-                .ok_or_else(|| format!("{path}.settings.port is invalid for psiphon"))?
-                as u16,
-        ),
+                .filter(|number| (min..=max).contains(number))
+                .ok_or_else(|| {
+                    format!("{path}.settings.{key} must be an integer in {min}..={max}")
+                }),
+        }
     };
-    let user = server
-        .get("users")
-        .and_then(Value::as_array)
-        .and_then(|users| users.first())
-        .unwrap_or(server);
-    let text = |key: &str| {
-        user.get(key)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
+
+    let remote_server_list_urls = string_list("remoteServerListUrls")?;
+    let protocols = if settings.get("protocols").is_some() {
+        string_list("protocols")?
+    } else {
+        string_list("limitTunnelProtocols")?
     };
-    let auth = match (text("user"), text("pass")) {
-        (None, None) => None,
-        (Some(username), Some(password)) => Some(SocksCredential {
-            username: username.into(),
-            password: password.into(),
-        }),
-        _ => return Err(format!("{path}.settings: psiphon needs both user and pass")),
+    const PROTOCOLS: &[&str] = &[
+        "SSH",
+        "OSSH",
+        "TLS-OSSH",
+        "SHADOWSOCKS-OSSH",
+        "UNFRONTED-MEEK-OSSH",
+        "UNFRONTED-MEEK-HTTPS-OSSH",
+        "UNFRONTED-MEEK-SESSION-TICKET-OSSH",
+        "FRONTED-MEEK-OSSH",
+        "FRONTED-MEEK-HTTP-OSSH",
+        "QUIC-OSSH",
+        "FRONTED-MEEK-QUIC-OSSH",
+        "TAPDANCE-OSSH",
+        "CONJURE-OSSH",
+    ];
+    if let Some(unknown) = protocols
+        .iter()
+        .find(|name| !PROTOCOLS.contains(&name.as_ref()) && !name.starts_with("INPROXY-WEBRTC-"))
+    {
+        return Err(format!(
+            "{path}.settings.protocols contains unknown Psiphon transport {unknown:?}"
+        ));
+    }
+
+    let tactics = match settings.get("tactics") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(_) => return Err(format!("{path}.settings.tactics must be a boolean")),
     };
+
     Ok(OutboundProtocol::Psiphon(PsiphonConfig {
-        address: Address::parse_host(address),
-        port,
-        auth,
+        server_entries: entries.into(),
+        server_entry_signature_public_key: text("serverEntrySignaturePublicKey")?,
+        remote_server_list_urls,
+        egress_region: text("egressRegion")?,
+        protocols,
+        upstream_proxy_url: text("upstreamProxyUrl")?,
+        tactics,
+        tactics_url: text("tacticsUrl")?,
+        establish_timeout_seconds: number("establishTimeoutSeconds", 20, 1, 600)?,
+        establish_concurrency: number("establishConcurrency", 3, 1, 8)? as u8,
+        tunnel_pool_size: number("tunnelPoolSize", 1, 1, 32)? as u8,
+        max_channels: number("maxChannels", 128, 1, 4096)? as u32,
+        keepalive_interval_seconds: number("keepaliveIntervalSeconds", 25, 0, 3600)?,
+        propagation_channel_id: text("propagationChannelId")?,
+        sponsor_id: text("sponsorId")?,
+        client_version: text("clientVersion")?,
+        client_platform: text("clientPlatform")?,
     }))
 }
 
@@ -7264,6 +7354,21 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_profile_must_be_expanded_before_it_is_an_outbound() {
+        let config = serde_json::json!({
+            "outbounds": [{"tag": "proxy", "link": "chain://profile/invalid"}]
+        });
+        let error = match parse_config(&config) {
+            Ok(_) => panic!("a chain cannot be reduced to its exit outbound"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("pass it through the profile builder"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_link_outbound_can_be_carried_by_another_outbound() {
         let value = serde_json::json!({"outbounds": [
             {"tag": "server", "link": "trojan://secret@203.0.113.9:8443?security=tls&sni=t.example.com#s",
@@ -8457,28 +8562,56 @@ mod tests {
     }
 
     #[test]
-    fn a_psiphon_outbound_parses_both_settings_shapes() {
-        let (config, _) = parse_config(&serde_json::json!({
-            "outbounds": [{"protocol": "psiphon"}]
-        }))
-        .unwrap();
-        match &config.outbounds[0].protocol {
-            OutboundProtocol::Psiphon(p) => {
-                assert_eq!(p.port, None);
-                assert_eq!(p.address.to_string(), "127.0.0.1");
-            }
-            other => panic!("expected psiphon, got {other:?}"),
-        }
+    fn a_psiphon_outbound_parses_signed_entries_and_engine_settings() {
+        let entry = serde_json::json!({
+            "ipAddress": "192.0.2.10",
+            "region": "US",
+            "sshPort": 22,
+            "sshUsername": "user",
+            "sshPassword": "secret",
+            "sshObfuscatedKey": "obfuscated",
+            "sshHostKey": "host-key"
+        });
         let (config, _) = parse_config(&serde_json::json!({
             "outbounds": [{
-                "protocol": "aether",
-                "settings": {"servers": [{"address": "127.0.0.1", "port": 1080}]}
+                "protocol": "psiphon",
+                "settings": {
+                    "serverEntries": [entry],
+                    "protocols": ["OSSH"],
+                    "egressRegion": "US",
+                    "tunnelPoolSize": 8
+                }
+            }]
+        }))
+        .unwrap();
+        let OutboundProtocol::Psiphon(psiphon) = &config.outbounds[0].protocol else {
+            panic!("expected Psiphon protocol")
+        };
+        assert_eq!(psiphon.protocols.len(), 1);
+        assert_eq!(psiphon.protocols[0].as_ref(), "OSSH");
+        assert_eq!(psiphon.egress_region.as_deref(), Some("US"));
+        assert_eq!(psiphon.tunnel_pool_size, 8);
+        assert_eq!(
+            psiphon.to_settings()["protocols"],
+            serde_json::json!(["OSSH"])
+        );
+
+        let (config, _) = parse_config(&serde_json::json!({
+            "outbounds": [{
+                "protocol": "psiphon",
+                "settings": {
+                    "serverEntries": [],
+                    "remoteServerListUrls": ["https://lists.example.test/servers"],
+                    "serverEntrySignaturePublicKey": "dGVzdA=="
+                }
             }]
         }))
         .unwrap();
         assert!(matches!(
             &config.outbounds[0].protocol,
-            OutboundProtocol::Psiphon(p) if p.port == Some(1080)
+            OutboundProtocol::Psiphon(psiphon)
+                if psiphon.server_entries.as_ref() == "[]"
+                    && psiphon.remote_server_list_urls.len() == 1
         ));
     }
 }

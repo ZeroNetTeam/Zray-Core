@@ -38,6 +38,12 @@ jobs:
       - name: tests
         run: cargo test --workspace --all-targets
 
+      - name: Psiphon engine and runtime integration
+        run: |
+          cargo test --locked -p zero-psiphon --features test-util --lib
+          cargo test --locked -p zero-runtime --features psiphon --test psiphon_outbound
+          cargo check --locked -p zray-cli --features psiphon
+
       # Doc examples are not covered by --all-targets and are the easiest place
       # for a stale API to survive unnoticed.
       - name: doc tests
@@ -61,6 +67,7 @@ jobs:
       # Declaring an MSRV that the workspace does not actually build under is
       # worse than declaring none, because downstream trusts the number.
       - run: cargo check --workspace --all-targets
+      - run: cargo check --locked -p zray-cli --features psiphon
 
   policy:
     name: dependency and provenance policy
@@ -119,7 +126,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       # The TUN and raw-socket paths drift per platform, so every desktop
       # target is compiled even where the tests cannot run.
-      - run: cargo check --workspace --target ${{ matrix.target }}
+      - run: cargo check --locked --workspace --features zray-cli/psiphon --target ${{ matrix.target }}
 
   # macOS is a desktop target for the same crate set, and its utun and
   # ifconfig/route paths are the ones the cross job only type-checks.
