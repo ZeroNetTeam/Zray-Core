@@ -83,13 +83,9 @@ async fn connect_quic(
     tls: &zero_security::TlsParams,
 ) -> Result<(h3_quinn::quinn::Endpoint, h3_quinn::quinn::Connection), String> {
     let (endpoint, tls) = tls_client_config(addrs, tls)?;
-    let connection = crate::relay::connect_quic_endpoint(
-        &endpoint,
-        addrs,
-        &tls.server_name,
-        "Juicity QUIC",
-    )
-    .await?;
+    let connection =
+        crate::relay::connect_quic_endpoint(&endpoint, addrs, &tls.server_name, "Juicity QUIC")
+            .await?;
     Ok((endpoint, connection))
 }
 

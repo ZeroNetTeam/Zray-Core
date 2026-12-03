@@ -275,10 +275,7 @@ async fn connect_authenticated_with(
                                     break;
                                 }
                                 Ok(Err(error)) => last_error = Some(error.to_string()),
-                                Err(_) => {
-                                    last_error =
-                                        Some("handshake timed out".to_string())
-                                }
+                                Err(_) => last_error = Some("handshake timed out".to_string()),
                             }
                         }
                     }
@@ -316,12 +313,9 @@ async fn connect_authenticated_with(
     if let Some(accepted) = zero_rtt {
         // The authentication went out as early data; it only counts if the
         // server took it. Rejected, the streams it used are gone.
-        let accepted = tokio::time::timeout(
-            crate::relay::QUIC_HANDSHAKE_TIMEOUT,
-            accepted,
-        )
-        .await
-        .unwrap_or(false);
+        let accepted = tokio::time::timeout(crate::relay::QUIC_HANDSHAKE_TIMEOUT, accepted)
+            .await
+            .unwrap_or(false);
         if !accepted {
             connection.close(0u32.into(), b"0-RTT rejected");
             return Err(format!("Hysteria2 {ZERO_RTT_REJECTED}"));
@@ -571,12 +565,9 @@ pub async fn connect(
             .map_err(|error| format!("Hysteria2 response message: {error}"))?;
         Ok::<_, String>((status, message))
     };
-    let (status, message) = tokio::time::timeout(
-        crate::relay::QUIC_HANDSHAKE_TIMEOUT,
-        exchange,
-    )
-    .await
-    .map_err(|_| "Hysteria2 TCP request timed out".to_string())??;
+    let (status, message) = tokio::time::timeout(crate::relay::QUIC_HANDSHAKE_TIMEOUT, exchange)
+        .await
+        .map_err(|_| "Hysteria2 TCP request timed out".to_string())??;
     let padding_len = read_varint(&mut recv).await?;
     if padding_len > 4096 {
         return Err("Hysteria2 response padding is too large".into());

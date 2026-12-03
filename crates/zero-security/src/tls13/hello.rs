@@ -379,8 +379,8 @@ pub fn build(params: &HelloParams) -> (Vec<u8>, ClientKeypair) {
     {
         let algorithms: &[u16] = if chrome && params.chrome_155 {
             &[
-                GREASE, 0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805,
-                0x0501, 0x0806, 0x0601,
+                GREASE, 0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501,
+                0x0806, 0x0601,
             ]
         } else {
             &SIGNATURE_ALGORITHMS
