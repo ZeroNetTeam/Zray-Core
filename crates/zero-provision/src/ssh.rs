@@ -637,9 +637,9 @@ mod tests {
         async fn auth_publickey(
             &mut self,
             _user: &str,
-            public_key: &russh::keys::ssh_key::PublicKey,
+            key: russh::server::VerifiedPublicKey<'_>,
         ) -> Result<russh::server::Auth, Self::Error> {
-            let seen = public_key.fingerprint(HashAlg::Sha256).to_string();
+            let seen = key.public_key.fingerprint(HashAlg::Sha256).to_string();
             Ok(match (&self.1, self.0) {
                 (Some(accepted), Policy::KeysOnly) if *accepted == seen => {
                     russh::server::Auth::Accept
