@@ -5,6 +5,9 @@ or build the CLI with cargo build --locked -p zray-cli --features psiphon.
 The release workflow enables this feature explicitly on its packaged CLI. A
 feature-off build can still parse the configuration, but rejects attempts
 to open a Psiphon connection. The outbound carries TCP; UDP is not tunneled.
+For an already-running local companion app, configure an ordinary socks
+outbound instead. Native psiphon/aether outbounds reject legacy address/port
+settings rather than quietly dropping them.
 
 Supply a trusted embedded server entry (or a list) in serverEntries. For
 remote-only bootstrap, set remoteServerListUrls and

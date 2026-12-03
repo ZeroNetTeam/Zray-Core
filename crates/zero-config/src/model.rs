@@ -2522,6 +2522,26 @@ impl Outbound {
                     self.tag
                 ));
             }
+            if psiphon.remote_server_list_urls.len() > 4 {
+                return Err(format!(
+                    "outbound {}: at most four Psiphon remote server list URLs may be configured",
+                    self.tag
+                ));
+            }
+            if let Some(key) = &psiphon.server_entry_signature_public_key {
+                use base64::Engine as _;
+                let key = key.trim();
+                if key.len() != 44
+                    || !base64::engine::general_purpose::STANDARD
+                        .decode(key)
+                        .is_ok_and(|bytes| bytes.len() == 32)
+                {
+                    return Err(format!(
+                        "outbound {}: Psiphon signing public key must be a base64-encoded 32-byte Ed25519 key",
+                        self.tag
+                    ));
+                }
+            }
             if !(1..=600).contains(&psiphon.establish_timeout_seconds)
                 || !(1..=8).contains(&psiphon.establish_concurrency)
                 || !(1..=32).contains(&psiphon.tunnel_pool_size)
@@ -2533,20 +2553,30 @@ impl Outbound {
                     self.tag
                 ));
             }
-            for url in psiphon
-                .remote_server_list_urls
-                .iter()
-                .chain(psiphon.tactics_url.iter())
-            {
-                let parsed = url::Url::parse(url).map_err(|error| {
-                    format!(
-                        "outbound {}: invalid Psiphon URL {url:?}: {error}",
-                        self.tag
-                    )
-                })?;
-                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            for url in &psiphon.remote_server_list_urls {
+                if !url::Url::parse(url).is_ok_and(|parsed| {
+                    matches!(parsed.scheme(), "http" | "https")
+                        && parsed.host_str().is_some()
+                        && parsed.username().is_empty()
+                        && parsed.password().is_none()
+                        && parsed.fragment().is_none()
+                }) {
                     return Err(format!(
-                        "outbound {}: Psiphon remote URLs must use HTTP(S) and include a host",
+                        "outbound {}: Psiphon remote server list URLs must use HTTP(S), include a host and omit credentials and fragments",
+                        self.tag
+                    ));
+                }
+            }
+            if let Some(url) = &psiphon.tactics_url {
+                if !url::Url::parse(url).is_ok_and(|parsed| {
+                    parsed.scheme() == "https"
+                        && parsed.host_str().is_some()
+                        && parsed.username().is_empty()
+                        && parsed.password().is_none()
+                        && parsed.fragment().is_none()
+                }) {
+                    return Err(format!(
+                        "outbound {}: the Psiphon tactics URL must use HTTPS, include a host and omit credentials and fragments",
                         self.tag
                     ));
                 }

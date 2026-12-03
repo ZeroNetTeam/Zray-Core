@@ -2346,6 +2346,14 @@ fn parse_upstream(settings: Option<&Value>, path: &str, http: bool) -> R<Outboun
 /// hand-written config and a generated one look the same to the parser.
 pub(crate) fn parse_psiphon(settings: Option<&Value>, path: &str) -> R<OutboundProtocol> {
     let settings = settings.ok_or_else(|| format!("{path}.settings is required for psiphon"))?;
+    let settings = settings
+        .as_object()
+        .ok_or_else(|| format!("{path}.settings must be an object"))?;
+    if settings.contains_key("address") || settings.contains_key("port") {
+        return Err(format!(
+            "{path}: native Psiphon does not accept a local listener address or port; use a socks outbound for an existing local client, or supply a native Psiphon server profile"
+        ));
+    }
 
     let entries = match settings.get("serverEntries") {
         None | Some(Value::Null) => "[]".to_owned(),
@@ -2415,7 +2423,7 @@ pub(crate) fn parse_psiphon(settings: Option<&Value>, path: &str) -> R<OutboundP
     };
 
     let remote_server_list_urls = string_list("remoteServerListUrls")?;
-    let protocols = if settings.get("protocols").is_some() {
+    let protocols = if settings.contains_key("protocols") {
         string_list("protocols")?
     } else {
         string_list("limitTunnelProtocols")?
@@ -8602,7 +8610,7 @@ mod tests {
                 "settings": {
                     "serverEntries": [],
                     "remoteServerListUrls": ["https://lists.example.test/servers"],
-                    "serverEntrySignaturePublicKey": "dGVzdA=="
+                    "serverEntrySignaturePublicKey": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
                 }
             }]
         }))
@@ -8613,5 +8621,43 @@ mod tests {
                 if psiphon.server_entries.as_ref() == "[]"
                     && psiphon.remote_server_list_urls.len() == 1
         ));
+    }
+
+    #[test]
+    fn psiphon_rejects_invalid_bootstrap_trust_before_runtime() {
+        let parse = |settings| {
+            parse_config(&serde_json::json!({
+                "outbounds": [{"protocol": "psiphon", "settings": settings}]
+            }))
+            .unwrap_err()
+            .to_string()
+        };
+        let remote = "https://lists.example.test/servers";
+        let key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+        for invalid in ["", "not a signing key", "dGVzdA=="] {
+            let error = parse(serde_json::json!({
+                "remoteServerListUrls": [remote],
+                "serverEntrySignaturePublicKey": invalid,
+            }));
+            assert!(error.contains("signing public key"), "{error}");
+        }
+        let error = parse(serde_json::json!({
+            "remoteServerListUrls": vec![remote; 5],
+            "serverEntrySignaturePublicKey": key,
+        }));
+        assert!(error.contains("at most four"), "{error}");
+        let error = parse(serde_json::json!({
+            "remoteServerListUrls": [remote],
+            "serverEntrySignaturePublicKey": key,
+            "tactics": true,
+            "tacticsUrl": "http://tactics.example.test/"
+        }));
+        assert!(error.contains("tactics URL must use HTTPS"), "{error}");
+        let error = parse(serde_json::json!({
+            "remoteServerListUrls": ["https://example:fixture-password@lists.example.test/servers"],
+            "serverEntrySignaturePublicKey": key,
+        }));
+        assert!(error.contains("omit credentials"), "{error}");
+        assert!(!error.contains("fixture-password"));
     }
 }

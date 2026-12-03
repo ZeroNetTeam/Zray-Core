@@ -336,38 +336,23 @@ async fn a_refusal_from_the_upstream_fails_the_connection() {
     }
 }
 
-/// A `psiphon` outbound with an explicit port is the same local listener the
-/// SOCKS outbound uses; this proves the finder reaches it and leaves the name
-/// to the far side, exactly as a real Psiphon/Aether client expects.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_psiphon_outbound_finds_the_local_listener() {
-    let echo = echo_service().await;
-    let b = behaviour(echo);
-    let seen = Arc::clone(&b.seen);
-    let upstream = upstream(b).await;
-
-    let socks_port = free_port();
-    let runtime = spawn(json!({
-        "log": {"loglevel": "warning"},
-        "inbounds": [{
-            "tag": "socks-in", "listen": "127.0.0.1", "port": socks_port,
-            "protocol": "socks", "settings": {"udp": false},
-        }],
-        "outbounds": [{
-            "tag": "psiphon", "protocol": "psiphon",
-            "settings": {"address": "127.0.0.1", "port": upstream.port()},
-        }],
-    }));
-    tokio::time::timeout(Duration::from_secs(30), runtime.wait_until_listening())
-        .await
-        .expect("client never bound its listeners");
-
-    let socks = SocketAddr::new("127.0.0.1".parse().unwrap(), socks_port);
-    let (code, mut stream) = connect_domain(socks, "echo.invalid", 4433).await.unwrap();
-    assert_eq!(code, 0, "CONNECT through the Psiphon listener failed");
-    echoes(&mut stream, b"via psiphon").await;
-    assert_eq!(
-        seen.lock().unwrap().as_slice(),
-        [Seen::Name("echo.invalid".into(), 4433)]
-    );
+/// An existing companion listener must be configured as SOCKS, never as a
+/// native Psiphon profile that appears valid but cannot dial.
+#[test]
+fn a_legacy_psiphon_listener_config_is_rejected_before_startup() {
+    for protocol in ["psiphon", "aether"] {
+        let config = json!({
+            "inbounds": [{
+                "tag": "socks-in", "listen": "127.0.0.1", "port": 0,
+                "protocol": "socks", "settings": {"udp": false},
+            }],
+            "outbounds": [{
+                "tag": "proxy", "protocol": protocol,
+                "settings": {"address": "127.0.0.1", "port": 1080},
+            }],
+        });
+        let failure = zero_config::compile_config(&config, zero_core::GenerationId(1))
+            .expect_err("native Psiphon may not silently use a SOCKS listener");
+        assert!(failure.contains("use a socks outbound"), "{failure}");
+    }
 }
