@@ -87,14 +87,18 @@ fn init_logging() {
     });
 }
 
-fn spawn(config: Value) -> Arc<zero_runtime::Server> {
+fn make_server(config: Value) -> Arc<zero_runtime::Server> {
     init_logging();
     let (generation, _) = zero_config::compile_config(&config, zero_core::GenerationId(1))
         .unwrap_or_else(|error| panic!("configuration rejected: {error}\n{config:#}"));
-    let server = Arc::new(zero_runtime::Server::new(zero_runtime::ServerConfig {
+    Arc::new(zero_runtime::Server::new(zero_runtime::ServerConfig {
         config: Arc::clone(&generation.config),
         generation: generation.id,
-    }));
+    }))
+}
+
+fn spawn(config: Value) -> Arc<zero_runtime::Server> {
+    let server = make_server(config);
     let running = Arc::clone(&server);
     tokio::spawn(async move {
         if let Err(error) = running.run().await {
@@ -102,6 +106,63 @@ fn spawn(config: Value) -> Arc<zero_runtime::Server> {
         }
     });
     server
+}
+
+/// Hand the caller a port only after the runtime has bound it. The allocator
+/// cannot protect the bind from other processes (or from an outgoing socket).
+/// Retry only address collisions, with a fresh configuration and a hard deadline.
+async fn start_tcp_on_free_port(
+    mut next_port: impl FnMut() -> u16,
+    config: impl Fn(u16) -> Value,
+) -> (Arc<zero_runtime::Server>, u16) {
+    use std::io::ErrorKind;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    for _ in 0..8 {
+        let port = next_port();
+        let server = make_server(config(port));
+        let mut task = tokio::spawn(Arc::clone(&server).run());
+        let result = tokio::time::timeout_at(deadline, async {
+            tokio::select! {
+                biased;
+                result = &mut task => Some(result),
+                () = server.wait_until_listening() => None,
+            }
+        })
+        .await;
+        match result {
+            Ok(None) => return (server, port),
+            Ok(Some(Ok(Err(error)))) if error.kind() == ErrorKind::AddrInUse => continue,
+            Ok(Some(result)) => panic!("server stopped during startup on port {port}: {result:?}"),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                panic!("server never reported its listeners bound on port {port}");
+            }
+        }
+    }
+    panic!("could not bind a TCP test listener after 8 address collisions");
+}
+
+#[tokio::test]
+async fn tcp_test_server_retries_an_address_collision() {
+    // Hold the first port open so the first bind must fail, rather than
+    // depending on another test to win the race.
+    let occupied = StdListener::bind("127.0.0.1:0").unwrap();
+    let busy = occupied.local_addr().unwrap().port();
+    let mut first = Some(busy);
+    let (_, bound) = start_tcp_on_free_port(
+        || first.take().unwrap_or_else(free_tcp_port),
+        |port| {
+            json!({
+                "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": port,
+                              "protocol": "socks", "settings": {}}],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            })
+        },
+    )
+    .await;
+    assert_ne!(busy, bound);
 }
 
 /// Wait for a spawned server to report every listener bound.
@@ -633,36 +694,38 @@ async fn tide_runs_over_reality_and_refuses_the_wrong_key() {
     let reality_public = x25519_dalek::PublicKey::from(&reality_secret);
     let other_public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([22u8; 32]));
     let echo = echo_service().await;
-    let (server_port, socks_port, wrong_port) = (free_tcp_port(), free_tcp_port(), free_tcp_port());
     let (secret, public) = generate_keypair();
     let user = [7u8; 16];
-    let server = spawn(json!({
-        "log": {"loglevel": "warning"},
-        "inbounds": [{
-            "tag": "zerov1-in",
-            "listen": "127.0.0.1",
-            "port": server_port,
-            "protocol": "zerov1",
-            "settings": {
-                "path": "/assets/app",
-                "secretKey": encode_key(&secret),
-                "users": [{"id": encode_key(&user), "name": "test"}],
-            },
-            "streamSettings": {
-                "network": "tcp",
-                "security": "reality",
-                "realitySettings": {
-                    "dest": echo.to_string(),
-                    "serverNames": ["www.example.test"],
-                    "privateKey": encode(&reality_secret.to_bytes()),
-                    "shortIds": ["ab12cd34ef56ab12"],
+    let (server, server_port) = start_tcp_on_free_port(free_tcp_port, |server_port| {
+        json!({
+            "log": {"loglevel": "warning"},
+            "inbounds": [{
+                "tag": "zerov1-in",
+                "listen": "127.0.0.1",
+                "port": server_port,
+                "protocol": "zerov1",
+                "settings": {
+                    "path": "/assets/app",
+                    "secretKey": encode_key(&secret),
+                    "users": [{"id": encode_key(&user), "name": "test"}],
                 },
-            },
-        }],
-        "outbounds": [{"tag": "direct", "protocol": "freedom"}],
-    }));
+                "streamSettings": {
+                    "network": "tcp",
+                    "security": "reality",
+                    "realitySettings": {
+                        "dest": echo.to_string(),
+                        "serverNames": ["www.example.test"],
+                        "privateKey": encode(&reality_secret.to_bytes()),
+                        "shortIds": ["ab12cd34ef56ab12"],
+                    },
+                },
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        })
+    })
+    .await;
     let client = |socks_port: u16, public_key: &x25519_dalek::PublicKey| {
-        spawn(json!({
+        json!({
             "log": {"loglevel": "warning"},
             "inbounds": [{
                 "tag": "socks-in",
@@ -692,13 +755,12 @@ async fn tide_runs_over_reality_and_refuses_the_wrong_key() {
                     },
                 },
             }],
-        }))
+        })
     };
-    let good = client(socks_port, &reality_public);
-    let wrong = client(wrong_port, &other_public);
-    wait_until_listening(&server).await;
-    wait_until_listening(&good).await;
-    wait_until_listening(&wrong).await;
+    let (_, socks_port) =
+        start_tcp_on_free_port(free_tcp_port, |port| client(port, &reality_public)).await;
+    let (_, wrong_port) =
+        start_tcp_on_free_port(free_tcp_port, |port| client(port, &other_public)).await;
 
     let socks = SocketAddr::new("127.0.0.1".parse().unwrap(), socks_port);
     let mut stream = socks_connect(socks, echo).await.unwrap();
