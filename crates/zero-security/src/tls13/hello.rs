@@ -672,8 +672,11 @@ mod tests {
             .find(|(kind, _)| *kind == ext::SIGNATURE_ALGORITHMS)
             .expect("signature_algorithms");
         let ids: Vec<u16> = sigalgs.1[2..]
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
             .collect();
         assert_eq!(ids.len(), 12);
         assert_eq!(ids[1], 0x0904, "post-quantum first after GREASE");

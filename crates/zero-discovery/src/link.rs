@@ -689,7 +689,10 @@ pub(crate) mod tests {
 
         for scheme in ["psiphon", "aether"] {
             let link = format!("{scheme}://profile/{payload}#native%20profile");
-            assert_eq!(extract_links(&format!("profile: {link}")), [link.clone()]);
+            assert_eq!(
+                extract_links(&format!("profile: {link}")),
+                std::slice::from_ref(&link)
+            );
             let candidate = parse_candidate(&link).expect("profile parses");
             assert_eq!(candidate.info.protocol, "psiphon");
             assert_eq!(candidate.info.name, "native profile");
@@ -718,7 +721,10 @@ pub(crate) mod tests {
             .encode(serde_json::to_vec(&payload).unwrap());
         let link = format!("chain://profile/{encoded}#Trojan%20via%20Psiphon");
 
-        assert_eq!(extract_links(&format!("profile: {link}")), [link.clone()]);
+        assert_eq!(
+            extract_links(&format!("profile: {link}")),
+            std::slice::from_ref(&link)
+        );
         let candidate = parse_candidate(&link).expect("chain profile parses");
         assert_eq!(candidate.info.protocol, "trojan");
         assert_eq!(candidate.info.name, "Trojan via Psiphon");

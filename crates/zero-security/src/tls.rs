@@ -1404,8 +1404,11 @@ mod tests {
             .expect("a signature_algorithms extension");
         assert_eq!(sigalgs.1.len(), 2 + 12 * 2);
         let ids: Vec<u16> = sigalgs.1[2..]
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
             .collect();
         assert_eq!(ids[0] & 0x0f0f, 0x0a0a, "the first entry is GREASE");
         assert_eq!(
