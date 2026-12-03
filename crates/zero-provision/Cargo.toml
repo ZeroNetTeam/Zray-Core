@@ -18,7 +18,7 @@ zero-protocol = { workspace = true }
 # host key, and without it their key exchange fails with "wrong server
 # signature". The crate is only used to verify signatures here, and is already
 # in the build through Arti.
-russh = { version = "0.64", default-features = false, features = ["ring", "rsa"] }
+russh = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { version = "0.7", default-features = false }
 serde = { workspace = true }

@@ -57,7 +57,7 @@ version = "0.3"
 version = "0.8"
 
 [dependencies.smoltcp]
-version = "0.12"
+version = "0.13.1"
 features = [
     "std",
     "log",

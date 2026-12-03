@@ -980,7 +980,7 @@ impl TunDevice {
                 .map_err(TunError::Open)?;
             set_nonblocking(&file).map_err(TunError::Open)?;
             configure_linux(&file, &config).map_err(TunError::Configure)?;
-            let io = AsyncFd::new(file).map_err(TunError::Open)?;
+            let io = register_tun_file(file)?;
             Ok(Self {
                 io,
                 max_packet_size: config.max_packet_size,
@@ -997,7 +997,7 @@ impl TunDevice {
         {
             let (file, name) = open_utun(&config)?;
             set_nonblocking(&file).map_err(TunError::Open)?;
-            let io = AsyncFd::new(file).map_err(TunError::Open)?;
+            let io = register_tun_file(file)?;
             Ok(Self {
                 io,
                 max_packet_size: config.max_packet_size,
@@ -1076,7 +1076,7 @@ impl TunDevice {
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
             return Err(TunError::Open(io::Error::last_os_error()));
         }
-        let io = AsyncFd::new(file).map_err(TunError::Open)?;
+        let io = register_tun_file(file)?;
         Ok(Self {
             io,
             max_packet_size: config.max_packet_size,
@@ -1762,6 +1762,15 @@ fn open_utun(config: &TunConfig) -> Result<(std::fs::File, String), TunError> {
         .unwrap_or(written);
     let name = String::from_utf8_lossy(&name[..end]).into_owned();
     Ok((file, name))
+}
+
+#[cfg(unix)]
+fn register_tun_file(file: std::fs::File) -> Result<AsyncFd<std::fs::File>, TunError> {
+    // SAFETY: File owns an open descriptor with a stable identity. It is
+    // moved into AsyncFd, retained unchanged until deregistration, and never
+    // closed separately. Adopting a foreign fd requires the caller to give
+    // up ownership before this point.
+    unsafe { AsyncFd::register(file) }.map_err(|error| TunError::Open(error.into()))
 }
 
 #[cfg(unix)]
