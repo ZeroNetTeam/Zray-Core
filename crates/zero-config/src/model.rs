@@ -324,6 +324,7 @@ impl Fingerprint {
 // shapes live in zero-security's product-owned Xray profile corpus.
 const XRAY_PROFILE_NAMES: &[&str] = &[
     "hellochrome_auto",
+    "hellochrome_155",
     "hellochrome_133",
     "hellofirefox_auto",
     "hellofirefox_148",
