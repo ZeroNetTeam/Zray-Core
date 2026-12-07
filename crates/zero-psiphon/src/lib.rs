@@ -16,6 +16,7 @@
 //! * [`json`] — the exact JSON encoding Go's `encoding/json` produces, which
 //!   the server-entry signature covers.
 //! * [`config`] — the client configuration (`"Psiphon"` in a Zray outbound).
+//! * [`network`] — the network's address and trust root, pinned as constants.
 //! * [`tactics`] — remote parameter fetch and signature verification.
 //! * [`obfuscator`] — the obfuscated SSH (OSSH) layer.
 //! * [`meek`] — the HTTP request/response carrier Psiphon calls meek.
@@ -31,6 +32,7 @@ pub mod error;
 pub mod json;
 pub mod meek;
 pub(crate) mod nacl_box;
+pub mod network;
 pub mod obfuscator;
 pub mod protocol;
 pub mod server_entry;
