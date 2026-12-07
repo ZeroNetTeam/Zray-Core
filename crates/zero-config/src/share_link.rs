@@ -23,6 +23,16 @@ pub struct ShareLink {
     pub link: String,
 }
 
+/// A saved two-profile chain. The exit handles destinations; the carrier
+/// reaches the exit's server. The links stay intact so newer transport fields
+/// are not lost while the core composes the runtime config.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChainProfile {
+    pub primary_link: String,
+    pub carrier_link: String,
+    pub remark: String,
+}
+
 /// Decode a subscription body: either newline-separated links, or a single
 /// base64 blob containing them.
 pub fn parse_subscription(body: &str) -> Vec<Result<ShareLink, String>> {
@@ -135,6 +145,7 @@ fn parse_link_inner(link: &str) -> Result<ShareLink, String> {
         // Aether is a Psiphon distribution; both expose the same local
         // SOCKS5 listener, so both schemes name the same outbound.
         "psiphon" | "aether" => parse_psiphon(rest),
+        "chain" => parse_chain(rest),
         "masterdns" => parse_masterdns(rest),
         // `tor://#name`: Tor with its defaults. Bridges do not fit a link
         // sensibly (they carry spaces and certificates), so they live in JSON.
@@ -592,76 +603,123 @@ fn parse_socks(rest: &str) -> Result<ShareLink, String> {
     })
 }
 
-/// `psiphon://`, `psiphon://1080`, `psiphon://127.0.0.1:1080#name`, or
-/// `psiphon://user:pass@127.0.0.1:1080#name` (and the same with `aether://`).
-///
-/// An empty authority is the normal form: Psiphon and Aether choose their
-/// local SOCKS port at start-up, so the link says "find it" and the runtime
-/// probes the usual ports. A named port pins it.
+/// Decode and validate a saved chain link. The primary is the exit and must be
+/// a stream protocol that the runtime can layer over a carrier; the carrier
+/// must be a single outbound so the runtime cannot enter a hidden chain loop.
+pub fn parse_chain_profile(link: &str) -> Result<ChainProfile, String> {
+    let (scheme, rest) = link
+        .trim()
+        .split_once("://")
+        .ok_or_else(|| "chain profile has no scheme".to_string())?;
+    if !scheme.eq_ignore_ascii_case("chain") {
+        return Err("not a chain profile".into());
+    }
+    let (profile, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let Some(encoded) = profile.strip_prefix("profile/") else {
+        return Err("chain profile must use chain://profile/<payload>".into());
+    };
+    if encoded.is_empty() || encoded.len() > 1_400_000 {
+        return Err("chain profile payload must be non-empty and at most 1 MiB".into());
+    }
+
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::URL_SAFE
+        .decode(encoded)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded))
+        .map_err(|_| "chain profile payload is not URL-safe base64".to_string())?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("chain profile payload exceeds 1 MiB".into());
+    }
+    let payload: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "chain profile payload is not valid JSON".to_string())?;
+    let field = |name: &str| -> Result<String, String> {
+        payload
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("chain profile is missing {name}"))
+    };
+    let primary_link = field("primaryLink")?;
+    let carrier_link = field("carrierLink")?;
+    if primary_link == carrier_link {
+        return Err("a chain profile cannot use the same link as both hops".into());
+    }
+    let primary_scheme = primary_link.split_once("://").map(|(scheme, _)| scheme);
+    let carrier_scheme = carrier_link.split_once("://").map(|(scheme, _)| scheme);
+    if primary_scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("chain"))
+        || carrier_scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("chain"))
+    {
+        return Err("nested chain profiles are not supported".into());
+    }
+
+    let primary = parse_link(&primary_link)?;
+    if matches!(primary.outbound.protocol, OutboundProtocol::Psiphon(_))
+        || !primary.outbound.chainable()
+    {
+        return Err("the chain exit must be a stream outbound that supports dialerProxy".into());
+    }
+    if primary.outbound.stream.sockopt.dialer_proxy.is_some() {
+        return Err("the chain exit already has a dialerProxy".into());
+    }
+    let carrier = parse_link(&carrier_link)?;
+    if carrier.outbound.stream.sockopt.dialer_proxy.is_some() {
+        return Err("the chain carrier already has a dialerProxy".into());
+    }
+
+    Ok(ChainProfile {
+        primary_link,
+        carrier_link,
+        remark: decode(fragment),
+    })
+}
+
+fn parse_chain(rest: &str) -> Result<ShareLink, String> {
+    let profile = parse_chain_profile(&format!("chain://{rest}"))?;
+    let primary = parse_link(&profile.primary_link)?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: profile.remark,
+        outbound: primary.outbound,
+    })
+}
+
+/// A local Psiphon listener URL cannot describe the native protocol client: it
+/// has no signed server entries or trust key. A native profile uses
+/// `psiphon://profile/<base64url-json>` (or `aether://profile/...`); the payload
+/// is the Psiphon settings object from an Xray outbound.
 fn parse_psiphon(rest: &str) -> Result<ShareLink, String> {
-    let (body, fragment) = rest.split_once('#').unwrap_or((rest, ""));
-    let (authority, query) = body.split_once('?').unwrap_or((body, ""));
-    let mut port = None;
-    let mut userinfo = None;
-    let mut host = "127.0.0.1";
-    let authority = authority.trim_end_matches('/');
-    let host_part = match authority.rsplit_once('@') {
-        Some((user, host)) => {
-            userinfo = Some(user);
-            host
-        }
-        None => authority,
+    let (profile, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let Some(encoded) = profile.strip_prefix("profile/") else {
+        return Err(
+            "Psiphon links do not include signed server entries; import a Psiphon profile with serverEntries or a signed remote server list"
+                .into(),
+        );
     };
-    if !host_part.is_empty() {
-        if let Ok(number) = host_part.parse::<u16>() {
-            if number == 0 {
-                return Err("Psiphon link port must be 1-65535".into());
-            }
-            port = Some(number);
-        } else if let Some((parsed_host, parsed_port)) =
-            zero_core::address::split_host_port(host_part)
-        {
-            if parsed_port == 0 {
-                return Err("Psiphon link port must be 1-65535".into());
-            }
-            host = parsed_host;
-            port = Some(parsed_port);
-        } else {
-            host = host_part;
-        }
+    const MAX_PROFILE_BYTES: usize = 1024 * 1024;
+    if encoded.is_empty() || encoded.len() > 1_400_000 {
+        return Err("Psiphon profile payload must be non-empty and at most 1 MiB".into());
     }
-    for pair in query.split('&') {
-        if let Some((key, value)) = pair.split_once('=') {
-            if key.eq_ignore_ascii_case("port") {
-                let value: u16 = decode(value)
-                    .parse()
-                    .map_err(|_| "Psiphon link port is invalid".to_string())?;
-                if value == 0 {
-                    return Err("Psiphon link port must be 1-65535".into());
-                }
-                port = Some(value);
-            }
-        }
+
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::URL_SAFE
+        .decode(encoded)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded))
+        .map_err(|_| "Psiphon profile payload is not URL-safe base64".to_string())?;
+    if bytes.len() > MAX_PROFILE_BYTES {
+        return Err("Psiphon profile payload exceeds 1 MiB".into());
     }
-    let auth = match userinfo.filter(|user| !user.is_empty()) {
-        None => None,
-        Some(user) => {
-            let (username, password) = user
-                .split_once(':')
-                .ok_or_else(|| "Psiphon link credential must be user:password".to_string())?;
-            Some(SocksCredential {
-                username: decode(username).into(),
-                password: decode(password).into(),
-            })
-        }
-    };
+    let settings: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "Psiphon profile payload is not valid JSON".to_string())?;
+    if !settings.is_object() {
+        return Err("Psiphon profile payload must be a settings object".into());
+    }
+
+    let protocol = crate::xray_json::parse_psiphon(Some(&settings), "psiphon")?;
     let outbound = Outbound {
         tag: Arc::from("proxy"),
-        protocol: OutboundProtocol::Psiphon(PsiphonConfig {
-            address: Address::parse_host(host),
-            port,
-            auth,
-        }),
+        protocol,
         stream: StreamSettings::default(),
         mux: MuxConfig::default(),
     };
@@ -2751,29 +2809,108 @@ mod tests {
         assert!(!format!("{a:?}").contains("sesame"));
     }
     #[test]
-    fn psiphon_and_aether_links_name_a_local_listener() {
-        let link = parse_link("psiphon://#Aether").unwrap();
-        assert_eq!(link.remark, "Aether");
-        match &link.outbound.protocol {
-            OutboundProtocol::Psiphon(p) => {
-                assert_eq!(p.address.to_string(), "127.0.0.1");
-                assert_eq!(p.port, None);
-                assert!(p.auth.is_none());
-            }
-            other => panic!("expected psiphon, got {other:?}"),
+    fn psiphon_share_links_require_a_real_server_profile() {
+        for link in ["psiphon://#Aether", "aether://user:pass@127.0.0.1:1080#A"] {
+            let error = parse_link(link).unwrap_err();
+            assert!(error.contains("signed server entries"), "{error}");
         }
+    }
+    #[test]
+    fn psiphon_and_aether_profile_links_parse_signed_remote_lists() {
+        use base64::Engine as _;
 
-        let pinned = parse_link("aether://user:pass@127.0.0.1:1080#A").unwrap();
-        match &pinned.outbound.protocol {
-            OutboundProtocol::Psiphon(p) => {
-                assert_eq!(p.port, Some(1080));
-                let auth = p.auth.as_ref().expect("credential");
-                assert_eq!(&*auth.username, "user");
-                assert_eq!(&*auth.password, "pass");
-            }
-            other => panic!("expected psiphon, got {other:?}"),
+        let settings = serde_json::json!({
+            "remoteServerListUrls": ["https://servers.example.test/list"],
+            "serverEntrySignaturePublicKey": base64::engine::general_purpose::STANDARD
+                .encode([7u8; 32])
+        });
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&settings).unwrap());
+
+        for scheme in ["psiphon", "aether"] {
+            let link = format!("{scheme}://profile/{payload}#native%20profile");
+            let parsed = parse_link(&link).unwrap();
+            assert_eq!(parsed.remark, "native profile");
+            assert!(matches!(
+                parsed.outbound.protocol,
+                OutboundProtocol::Psiphon(_)
+            ));
         }
-        assert!(parse_link("psiphon://1080").is_ok());
-        assert!(parse_link("psiphon://0").is_err());
+    }
+    #[test]
+    fn chain_profile_keeps_a_trojan_exit_and_psiphon_carrier() {
+        use base64::Engine as _;
+
+        let settings = serde_json::json!({
+            "remoteServerListUrls": ["https://servers.example.test/list"],
+            "serverEntrySignaturePublicKey": base64::engine::general_purpose::STANDARD
+                .encode([7u8; 32])
+        });
+        let carrier_payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&settings).unwrap());
+        let primary = "trojan://secret@exit.example.test:443?security=tls&sni=exit.example.test#exit";
+        let carrier = format!("psiphon://profile/{carrier_payload}#carrier");
+        let payload = serde_json::json!({
+            "primaryLink": primary,
+            "carrierLink": carrier
+        });
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&payload).unwrap());
+        let link = format!("chain://profile/{encoded}#Trojan%20via%20Psiphon");
+
+        let profile = parse_chain_profile(&link).unwrap();
+        assert_eq!(profile.primary_link, primary);
+        assert_eq!(profile.carrier_link, carrier);
+        assert_eq!(profile.remark, "Trojan via Psiphon");
+        let parsed = parse_link(&link).unwrap();
+        assert_eq!(parsed.remark, profile.remark);
+        assert!(matches!(parsed.outbound.protocol, OutboundProtocol::Trojan(_)));
+    }
+
+    #[test]
+    fn chain_profiles_reject_cycles_and_non_chainable_exits() {
+        use base64::Engine as _;
+
+        let primary = "trojan://secret@exit.example.test:443?security=tls&sni=exit.example.test";
+        let same_payload = serde_json::json!({
+            "primaryLink": primary,
+            "carrierLink": primary
+        });
+        let same_encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&same_payload).unwrap());
+        let error = match parse_chain_profile(&format!("chain://profile/{same_encoded}")) {
+            Ok(_) => panic!("a chain cannot carry itself"),
+            Err(error) => error,
+        };
+        assert!(error.contains("same link"), "{error}");
+
+        let psiphon_settings = serde_json::json!({
+            "remoteServerListUrls": ["https://servers.example.test/list"],
+            "serverEntrySignaturePublicKey": base64::engine::general_purpose::STANDARD
+                .encode([7u8; 32])
+        });
+        let psiphon_payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&psiphon_settings).unwrap());
+        let psiphon = format!("psiphon://profile/{psiphon_payload}");
+        let payload = serde_json::json!({"primaryLink": psiphon, "carrierLink": primary});
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&payload).unwrap());
+        let error = match parse_chain_profile(&format!("chain://profile/{encoded}")) {
+            Ok(_) => panic!("Psiphon cannot be the exit of a stream chain"),
+            Err(error) => error,
+        };
+        assert!(error.contains("chain exit must be a stream outbound"), "{error}");
+
+        let payload = serde_json::json!({
+            "primaryLink": primary,
+            "carrierLink": "chain://profile/invalid"
+        });
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&payload).unwrap());
+        let error = match parse_chain_profile(&format!("chain://profile/{encoded}")) {
+            Ok(_) => panic!("nested chains must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("nested chain profiles"), "{error}");
     }
 }

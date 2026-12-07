@@ -872,137 +872,48 @@ pub async fn connect_with_resolver(
     .await
 }
 
-/// The local ports Psiphon, Aether and the clients built on them use. Psiphon
-/// picks its SOCKS port at start-up unless configured, so there is no single
-/// number to hard-code; these are the defaults its desktop and Android
-/// wrappers write, plus Tor's, because Psiphon-over-Tor is a common chain.
-const PSIPHON_LOCAL_PORTS: &[u16] = &[
-    1080, 1081, 1082, 1083, 1085, 1086, 1088, 2080, 2081, 8080, 8081, 8888, 9050, 9150, 10808,
-    10809,
-];
-
-/// The listener a previous dial found, keyed by its address. Without this a
-/// link with no port would scan every candidate again for every connection;
-/// a found (port, HTTP?) pair is tried first and the rest only if it fails.
-static PSIPHON_LISTENERS: OnceLock<Mutex<HashMap<String, (u16, bool)>>> = OnceLock::new();
-
-/// One TCP destination through a local Psiphon/Aether listener.
-///
-/// The outbound is a finder, not a protocol: Psiphon and Aether run their own
-/// tunnel process and expose SOCKS5 (some builds also HTTP CONNECT) on
-/// loopback. This tries the configured port or the usual ones, speaks SOCKS5
-/// first and HTTP second, and remembers the pair that worked. UDP is refused
-/// because the listener carries TCP only, the same limit the reference clients
-/// have when chaining through Psiphon.
+/// Build a stream through the embedded Psiphon client. Server names are handed
+/// to Psiphon unresolved so destination DNS stays at the far end of the tunnel.
+#[cfg(feature = "psiphon")]
 async fn connect_psiphon(
-    config: &zero_config::PsiphonConfig,
+    psiphon: &zero_config::PsiphonConfig,
     destination: &Destination,
 ) -> Result<BoxStream, Failure> {
     if destination.network != zero_core::Network::Tcp {
         return Err(Failure::new(FailureKind::LocalPolicy, Stage::RequestSent)
-            .with_detail("Psiphon/Aether carries TCP only"));
+            .with_detail("Psiphon transports TCP streams only"));
     }
-    let credential = config
-        .auth
-        .as_ref()
-        .map(|auth| zero_protocol::socks::Credential {
-            username: auth.username.clone(),
-            password: auth.password.clone(),
-        });
-    let host = config.address.host_string();
-    let mut candidates: Vec<(u16, bool)> = Vec::new();
-    match config.port {
-        Some(port) => {
-            candidates.push((port, false));
-            candidates.push((port, true));
-        }
-        None => {
-            let cache = PSIPHON_LISTENERS.get_or_init(|| Mutex::new(HashMap::new()));
-            if let Some(found) = cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(&host)
-                .copied()
-            {
-                candidates.push(found);
-            }
-            for port in PSIPHON_LOCAL_PORTS {
-                for http in [false, true] {
-                    if !candidates.contains(&(*port, http)) {
-                        candidates.push((*port, http));
-                    }
-                }
-            }
-        }
-    }
-    let addrs = match &config.address {
-        Address::Ip(ip) => vec![SocketAddr::new(*ip, 0)],
-        Address::Domain(_) => match resolve_endpoint(&config.address, 0).await {
-            Ok(addrs) if !addrs.is_empty() => addrs,
-            _ => return Err(Failure::new(FailureKind::DnsNoData, Stage::Resolving)
-                .with_detail("Psiphon listener address did not resolve")),
-        },
-    };
-    let mut last_error = String::new();
-    for (port, http) in candidates {
-        for base in &addrs {
-            let target = SocketAddr::new(base.ip(), port);
-            let stream = match tokio::time::timeout(
-                std::time::Duration::from_millis(400),
-                zero_core::platform::connect_protected(target),
-            )
-            .await
-            {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(error)) => {
-                    last_error = format!("{target}: {error}");
-                    continue;
-                }
-                Err(_) => {
-                    last_error = format!("{target}: connect timed out");
-                    continue;
-                }
-            };
-            let tunnel = if http {
-                Box::pin(tokio::time::timeout(
-                    std::time::Duration::from_millis(1500),
-                    zero_protocol::socks::connect_http(stream, credential.as_ref(), destination),
-                ))
-                .await
-            } else {
-                Box::pin(tokio::time::timeout(
-                    std::time::Duration::from_millis(1500),
-                    zero_protocol::socks::connect_socks5(stream, credential.as_ref(), destination),
-                ))
-                .await
-            };
-            let tunnel = match tunnel {
-                Ok(result) => result,
-                Err(_) => {
-                    last_error = format!("{target}: proxy handshake timed out");
-                    continue;
-                }
-            };
-            match tunnel {
-                Ok(stream) => {
-                    let cache = PSIPHON_LISTENERS.get_or_init(|| Mutex::new(HashMap::new()));
-                    cache
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .insert(host.clone(), (port, http));
-                    tracing::info!(%target, http, "Psiphon/Aether listener found");
-                    return Ok(boxed(stream));
-                }
-                Err(error) => last_error = format!("{target}: {error}"),
-            }
-        }
-    }
-    Err(
-        Failure::new(FailureKind::TcpUnreachable, Stage::SocketConnected).with_detail(format!(
-            "no Psiphon/Aether listener answered on {} ({last_error})",
-            config.address.host_string()
-        )),
+    let config =
+        zero_psiphon::ClientConfig::from_value(psiphon.to_settings()).map_err(|error| {
+            Failure::new(FailureKind::LocalPolicy, Stage::Resolving)
+                .with_detail(format!("Psiphon configuration: {error}"))
+        })?;
+    let started = std::time::Instant::now();
+    let stream = zero_psiphon::dial(
+        &config,
+        &destination.address.host_string(),
+        destination.port,
     )
+    .await
+    .map_err(|error| {
+        Failure::new(FailureKind::TcpUnreachable, Stage::SocketConnected)
+            .with_detail(format!("Psiphon tunnel: {error}"))
+    })?;
+    tracing::info!(
+        port = destination.port,
+        waited_ms = started.elapsed().as_millis() as u64,
+        "opened a Psiphon stream"
+    );
+    Ok(stream)
+}
+
+#[cfg(not(feature = "psiphon"))]
+async fn connect_psiphon(
+    _psiphon: &zero_config::PsiphonConfig,
+    _destination: &Destination,
+) -> Result<BoxStream, Failure> {
+    Err(Failure::new(FailureKind::LocalPolicy, Stage::Resolving)
+        .with_detail("this build was made without Psiphon support; enable the `psiphon` feature"))
 }
 
 /// Open a stream through the embedded Tor client.
