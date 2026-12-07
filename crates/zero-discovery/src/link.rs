@@ -428,7 +428,7 @@ pub fn guess_country(remark: &str) -> String {
 
 // ------------------------------------------------------------ text to links
 
-const SCHEMES: [&str; 14] = [
+const SCHEMES: [&str; 17] = [
     "vless://",
     "vmess://",
     "trojan://",
@@ -440,6 +440,9 @@ const SCHEMES: [&str; 14] = [
     "zerov1://",
     "tide://",
     "warp://",
+    "psiphon://",
+    "aether://",
+    "chain://",
     "masterdns://",
     "juicity://",
     "direct://",
@@ -661,6 +664,18 @@ pub(crate) mod tests {
     pub const MASTERDNS: &str =
         "masterdns://k3y@t.example.com?server=203.0.113.7&resolvers=8.8.8.8#My%20DNS";
 
+    /// The publish marker the harvest writes at the top of `verified.txt` is a
+    /// comment, not a server: a feed carrying it must yield exactly the links
+    /// it had before the marker existed.
+    #[test]
+    fn a_publish_marker_is_not_a_config() {
+        let body = format!("#published 1765000000\n{WS_TLS}\n");
+        let (candidates, _) = parse_candidates(&body, &HashSet::new());
+        assert_eq!(candidates.len(), 1);
+        let (feed, _) = super::parse_feed_candidates(&body, &HashSet::new());
+        assert_eq!(feed.len(), 1);
+    }
+
     #[test]
     fn a_masterdns_link_is_found_in_text_and_described_by_its_domain() {
         let links = extract_links(&format!("here: {MASTERDNS} thanks"));
@@ -670,6 +685,54 @@ pub(crate) mod tests {
         assert_eq!(candidate.info.host, "t.example.com");
         assert_eq!(candidate.info.port, 53);
         assert_eq!(candidate.info.name, "My DNS");
+    }
+
+    #[test]
+    fn psiphon_profiles_are_found_in_text_and_summarized() {
+        use base64::Engine as _;
+
+        let settings = serde_json::json!({
+            "remoteServerListUrls": ["https://servers.example.test/list"],
+            "serverEntrySignaturePublicKey": base64::engine::general_purpose::STANDARD
+                .encode([7u8; 32])
+        });
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&settings).unwrap());
+
+        for scheme in ["psiphon", "aether"] {
+            let link = format!("{scheme}://profile/{payload}#native%20profile");
+            assert_eq!(extract_links(&format!("profile: {link}")), [link.clone()]);
+            let candidate = parse_candidate(&link).expect("profile parses");
+            assert_eq!(candidate.info.protocol, "psiphon");
+            assert_eq!(candidate.info.name, "native profile");
+        }
+    }
+
+    #[test]
+    fn chain_profiles_are_found_in_text_and_summarized_by_the_exit() {
+        use base64::Engine as _;
+
+        let server_settings = serde_json::json!({
+            "remoteServerListUrls": ["https://servers.example.test/list"],
+            "serverEntrySignaturePublicKey": base64::engine::general_purpose::STANDARD
+                .encode([7u8; 32])
+        });
+        let carrier_payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&server_settings).unwrap());
+        let carrier = format!("psiphon://profile/{carrier_payload}");
+        let primary = "trojan://secret@exit.example.test:443?security=tls&sni=exit.example.test#exit";
+        let payload = serde_json::json!({
+            "primaryLink": primary,
+            "carrierLink": carrier
+        });
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&payload).unwrap());
+        let link = format!("chain://profile/{encoded}#Trojan%20via%20Psiphon");
+
+        assert_eq!(extract_links(&format!("profile: {link}")), [link.clone()]);
+        let candidate = parse_candidate(&link).expect("chain profile parses");
+        assert_eq!(candidate.info.protocol, "trojan");
+        assert_eq!(candidate.info.name, "Trojan via Psiphon");
     }
 
     #[test]
