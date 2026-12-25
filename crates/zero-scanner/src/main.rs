@@ -16,7 +16,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Parser, Debug)]
 #[command(
     name = "zero-ip-scanner",
-    author = "Parsa",
+    author = "ZeGhostWriter",
     version = VERSION,
     about = "High-Performance Cloudflare IP Scanner in Rust"
 )]

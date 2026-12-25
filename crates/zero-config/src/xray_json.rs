@@ -7384,7 +7384,7 @@ mod tests {
         let value = serde_json::json!({"outbounds": [
             {"tag": "tide", "link": "zerov1://IJs62pjNyTJ6lcQI2RTJgw@203.0.113.9:443?key=8IlzK3FhAVnYNxXhX2Xvo8xANX6TjE8-zdHPObMR02A&path=%2Fstatic%2Fabc&security=tls&sni=t.example.com#t",
              "streamSettings": {"sockopt": {"dialerProxy": "reality"}}},
-            {"tag": "reality", "link": "vless://245abd35-7efa-4bc8-85d4-a04f3798329f@203.0.113.7:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=example.com&pbk=F6PK1mARGsyeoVDKws76F0tNoIC1wd9sEG20c7yF2wY&sid=7963d08380d47375&fp=chrome&type=tcp#r"}
+            {"tag": "reality", "link": "vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@203.0.113.7:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=example.com&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=0123456789abcdef&fp=chrome&type=tcp#r"}
         ]});
         let (config, _) = parse_config(&value).unwrap();
         assert!(matches!(

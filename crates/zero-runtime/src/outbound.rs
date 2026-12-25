@@ -108,6 +108,81 @@ enum EncryptedMiss {
     Failed(String),
 }
 
+#[derive(Clone)]
+struct CachedEndpoint {
+    addrs: Vec<SocketAddr>,
+    expires_at: std::time::Instant,
+    epoch: u64,
+}
+
+const ENDPOINT_DNS_CACHE_MAX: usize = 256;
+const ENDPOINT_DNS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+static ENDPOINT_DNS_CACHE: OnceLock<Mutex<HashMap<(String, u16), CachedEndpoint>>> = OnceLock::new();
+
+fn endpoint_cache() -> &'static Mutex<HashMap<(String, u16), CachedEndpoint>> {
+    ENDPOINT_DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_key(name: &str, port: u16) -> (String, u16) {
+    (name.to_ascii_lowercase(), port)
+}
+
+fn cached_endpoint_at(
+    name: &str,
+    port: u16,
+    now: std::time::Instant,
+) -> Option<Vec<SocketAddr>> {
+    let key = cache_key(name, port);
+    let epoch = crate::warm::network_epoch();
+    let mut cache = endpoint_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = cache.get(&key)?;
+    if now < entry.expires_at && entry.epoch == epoch {
+        Some(entry.addrs.clone())
+    } else {
+        cache.remove(&key);
+        None
+    }
+}
+
+fn store_endpoint_at(
+    name: &str,
+    port: u16,
+    addrs: Vec<SocketAddr>,
+    now: std::time::Instant,
+) {
+    if addrs.is_empty() {
+        return;
+    }
+    let key = cache_key(name, port);
+    let epoch = crate::warm::network_epoch();
+    let mut cache = endpoint_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.len() >= ENDPOINT_DNS_CACHE_MAX && !cache.contains_key(&key) {
+        cache.retain(|_, entry| now < entry.expires_at && entry.epoch == epoch);
+        if cache.len() >= ENDPOINT_DNS_CACHE_MAX {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+    }
+    cache.insert(
+        key,
+        CachedEndpoint {
+            addrs,
+            expires_at: now + ENDPOINT_DNS_CACHE_TTL,
+            epoch,
+        },
+    );
+}
+
 /// A domain's addresses: the system resolver first, encrypted DNS beside it.
 ///
 /// The system resolver is fast and, for most names, right. In Iran it is also
@@ -121,6 +196,15 @@ enum EncryptedMiss {
 /// query would otherwise cost its whole timeout before the second try). The
 /// first usable answer wins; the other is dropped.
 async fn resolve_domain(name: &str, port: u16) -> Result<Vec<SocketAddr>, Failure> {
+    if let Some(addrs) = cached_endpoint_at(name, port, std::time::Instant::now()) {
+        return Ok(addrs);
+    }
+    let addrs = resolve_domain_uncached(name, port).await?;
+    store_endpoint_at(name, port, addrs.clone(), std::time::Instant::now());
+    Ok(addrs)
+}
+
+async fn resolve_domain_uncached(name: &str, port: u16) -> Result<Vec<SocketAddr>, Failure> {
     let system = system_lookup(name, port);
     let encrypted = encrypted_lookup(name, port);
     tokio::pin!(system, encrypted);
@@ -236,7 +320,7 @@ fn endpoint_failure(name: &str, system: SystemMiss, encrypted: EncryptedMiss) ->
 const SYSTEM_DNS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 /// How long the system resolver is on its own before encrypted DNS is asked
 /// beside it.
-const SYSTEM_HEAD_START: std::time::Duration = std::time::Duration::from_millis(400);
+const SYSTEM_HEAD_START: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// An answer no public proxy server has: Iran's filtering block page
 /// (10.10.34.34–36), the unspecified address and loopback, which filtering
@@ -3474,6 +3558,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(a, vec![sa("1.2.3.4:443")]);
+    }
+
+    #[tokio::test]
+    async fn endpoint_dns_cache_hits_expires_and_invalidates_on_network_change() {
+        let host = "cache-test-unique.invalid";
+        let now = std::time::Instant::now();
+        let expected = vec![sa("198.51.100.42:443")];
+        store_endpoint_at(host, 443, expected.clone(), now);
+
+        // Cache hit before TTL expiry and same epoch, even via resolve_domain.
+        assert_eq!(cached_endpoint_at(host, 443, now), Some(expected.clone()));
+        let resolved = resolve_domain(host, 443).await.unwrap();
+        assert_eq!(resolved, expected);
+
+        // TTL expiry forces refresh.
+        assert_eq!(
+            cached_endpoint_at(host, 443, now + ENDPOINT_DNS_CACHE_TTL),
+            None
+        );
+
+        // Re-seed and bump network epoch -> immediately invalidated.
+        let now2 = std::time::Instant::now();
+        store_endpoint_at(host, 443, expected.clone(), now2);
+        assert_eq!(cached_endpoint_at(host, 443, now2), Some(expected));
+        crate::warm::network_changed();
+        assert_eq!(cached_endpoint_at(host, 443, now2), None);
     }
 
     #[test]

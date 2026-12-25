@@ -1711,12 +1711,12 @@ mod tests {
         );
         // A real UUID still parses as itself, dashed or not.
         expect(
-            "245abd35-7efa-4bc8-85d4-a04f3798329f",
-            "245abd35-7efa-4bc8-85d4-a04f3798329f",
+            "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+            "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
         );
         expect(
-            "245abd357efa4bc885d4a04f3798329f",
-            "245abd35-7efa-4bc8-85d4-a04f3798329f",
+            "a1b2c3d4e5f64a7b8c9d0e1f2a3b4c5d",
+            "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
         );
         // Xray's limits: empty, 31 bytes and over 36 are errors.
         assert!(parse_uuid("").is_err());
@@ -1726,14 +1726,14 @@ mod tests {
 
     #[test]
     fn fingerprints_follow_xray_defaults() {
-        const REALITY: &str = "vless://245abd35-7efa-4bc8-85d4-a04f3798329f@1.2.3.4:443?security=reality&sni=a.com&pbk=F6PK1mARGsyeoVDKws76F0tNoIC1wd9sEG20c7yF2wY&sid=ab&type=tcp";
+        const REALITY: &str = "vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@1.2.3.4:443?security=reality&sni=a.com&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=ab&type=tcp";
         let Security::Reality(r) = outbound(&format!("{REALITY}&fp=")).stream.security else {
             panic!()
         };
         assert_eq!(r.fingerprint, Fingerprint::Chrome, "empty fp is Chrome");
         assert!(parse_link(&format!("{REALITY}&fp=unsafe")).is_err());
 
-        const TLS: &str = "vless://245abd35-7efa-4bc8-85d4-a04f3798329f@1.2.3.4:443?security=tls&sni=a.com&type=ws";
+        const TLS: &str = "vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@1.2.3.4:443?security=tls&sni=a.com&type=ws";
         let Security::Tls(t) = outbound(&format!("{TLS}&fp=unsafe")).stream.security else {
             panic!()
         };
@@ -1754,7 +1754,7 @@ mod tests {
 
     #[test]
     fn transport_names_and_escaped_separators_are_tolerated() {
-        let o = outbound("vless://245abd35-7efa-4bc8-85d4-a04f3798329f@1.2.3.4:443?security=TLS&amp;type=Ws&amp;path=%2Fx&amp;sni=a.com");
+        let o = outbound("vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@1.2.3.4:443?security=TLS&amp;type=Ws&amp;path=%2Fx&amp;sni=a.com");
         assert!(matches!(o.stream.transport, Transport::WebSocket(_)));
         assert!(matches!(o.stream.security, Security::Tls(_)));
     }
@@ -1771,7 +1771,7 @@ mod tests {
         use base64::Engine;
         let mut base = serde_json::json!({
             "v": "2", "ps": "t", "add": "1.2.3.4", "port": "443",
-            "id": "245abd35-7efa-4bc8-85d4-a04f3798329f", "aid": "0",
+            "id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d", "aid": "0",
             "scy": "auto", "net": "tcp", "type": "none", "host": "", "path": "", "tls": ""
         });
         for (k, v) in fields.as_object().unwrap() {
@@ -1833,10 +1833,10 @@ mod tests {
         assert!(error.contains("rc4-md5"), "{error}");
     }
 
-    const VLESS_REALITY: &str = "vless://245abd35-7efa-4bc8-85d4-a04f3798329f@1.2.3.4:443\
+    const VLESS_REALITY: &str = "vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@1.2.3.4:443\
 ?encryption=none&flow=xtls-rprx-vision&security=reality\
 &sni=www.googletagmanager.com&fp=chrome\
-&pbk=F6PK1mARGsyeoVDKws76F0tNoIC1wd9sEG20c7yF2wY&sid=7963d08380d47375\
+&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=0123456789abcdef\
 &type=tcp&headerType=none#Test";
 
     const VLESS_WS: &str = "vless://2ff1826e-405c-40dc-8b36-9c4e14ad0d55@example.workers.dev:443\
@@ -1858,7 +1858,7 @@ mod tests {
         assert_eq!(&*r.server_name, "www.googletagmanager.com");
         assert_eq!(
             r.short_id,
-            vec![0x79, 0x63, 0xd0, 0x83, 0x80, 0xd4, 0x73, 0x75]
+            vec![0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]
         );
         assert_eq!(r.fingerprint, Fingerprint::Chrome);
         assert_eq!(l.outbound.stream.transport, Transport::Raw);
@@ -1956,7 +1956,7 @@ mod tests {
     fn rejects_reality_over_websocket() {
         let bad = VLESS_WS.replace(
             "security=tls",
-            "security=reality&pbk=F6PK1mARGsyeoVDKws76F0tNoIC1wd9sEG20c7yF2wY",
+            "security=reality&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
         );
         let err = parse_link(&bad).unwrap_err();
         assert!(err.contains("REALITY"), "unexpected: {err}");
@@ -2139,7 +2139,7 @@ mod tests {
         // Short text is a valid id to Xray (hashed into a UUID); what it
         // rejects is UUID-length text that is not hex, and anything longer.
         for bad_id in ["zz5abd35-7efa-4bc8-85d4-a04f3798329f", &"x".repeat(40)] {
-            let bad = VLESS_REALITY.replace("245abd35-7efa-4bc8-85d4-a04f3798329f", bad_id);
+            let bad = VLESS_REALITY.replace("a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d", bad_id);
             assert!(parse_link(&bad).unwrap_err().contains("UUID"), "{bad_id}");
         }
     }
@@ -2458,7 +2458,7 @@ mod tests {
         }
     }
 
-    const UUID: &str = "245abd35-7efa-4bc8-85d4-a04f3798329f";
+    const UUID: &str = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
 
     #[test]
     fn a_grpc_link_with_mode_multi_speaks_multihunk() {

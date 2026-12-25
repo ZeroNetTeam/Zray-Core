@@ -2041,6 +2041,10 @@ impl Server {
             ));
         }
 
+        // Pre-warm the primary proxy carrier right as listeners come up so
+        // the first user connection skips the cold handshake round trips.
+        self.prewarm_primary();
+
         // Every listener above is bound before its accept loop is spawned, so
         // reaching here means the server is accepting.
         // `send_replace`, not `send`: a `watch` send fails and leaves the
@@ -6326,6 +6330,25 @@ impl Server {
         Ok(chain)
     }
 
+    /// Pre-warm at most one carrier for the primary warmable proxy outbound.
+    pub(crate) fn prewarm_primary(&self) {
+        let cfg = self.config();
+        for outbound in cfg.outbounds.iter() {
+            if matches!(
+                outbound.protocol,
+                OutboundProtocol::Freedom { .. }
+                    | OutboundProtocol::Blackhole { .. }
+                    | OutboundProtocol::Dns { .. }
+            ) {
+                continue;
+            }
+            if outbound::warmable(outbound) {
+                self.prepare_carrier(outbound, crate::warm::key(outbound));
+                break;
+            }
+        }
+    }
+
     /// Prepare the next connection for `outbound` in the background, unless
     /// one is ready or on its way, or the pool is full.
     fn prepare_carrier(&self, outbound: &zero_config::Outbound, key: u64) {
@@ -9953,5 +9976,67 @@ mod tun_state_tests {
         assert!(!stats.tun_lost());
         stats.tun.store(TUN_LOST, Ordering::Relaxed);
         assert!(stats.tun_lost());
+    }
+
+    #[tokio::test]
+    async fn prewarm_primary_skips_non_warmable_and_is_bounded_to_one() {
+        let direct_only = serde_json::json!({
+            "inbounds": [{"tag": "socks", "listen": "127.0.0.1", "port": 1080, "protocol": "socks"}],
+            "outbounds": [
+                {"tag": "direct", "protocol": "freedom"},
+                {"tag": "block", "protocol": "blackhole"}
+            ]
+        });
+        let (gen1, _) =
+            zero_config::compile_config(&direct_only, zero_core::GenerationId(1)).unwrap();
+        let server1 = Server::new(ServerConfig {
+            config: Arc::clone(&gen1.config),
+            generation: gen1.id,
+        });
+        server1.prewarm_primary();
+        assert_eq!(server1.warm.held(), 0);
+
+        let with_warmable = serde_json::json!({
+            "inbounds": [{"tag": "socks", "listen": "127.0.0.1", "port": 1080, "protocol": "socks"}],
+            "outbounds": [
+                {"tag": "direct", "protocol": "freedom"},
+                {
+                    "tag": "ws-a",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{
+                        "address": "127.0.0.1",
+                        "port": 1,
+                        "users": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811", "encryption": "none"}]
+                    }]},
+                    "streamSettings": {
+                        "network": "ws",
+                        "wsSettings": {"path": "/a"},
+                        "security": "tls"
+                    }
+                },
+                {
+                    "tag": "ws-b",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{
+                        "address": "127.0.0.1",
+                        "port": 2,
+                        "users": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811", "encryption": "none"}]
+                    }]},
+                    "streamSettings": {
+                        "network": "ws",
+                        "wsSettings": {"path": "/b"},
+                        "security": "tls"
+                    }
+                }
+            ]
+        });
+        let (gen2, _) =
+            zero_config::compile_config(&with_warmable, zero_core::GenerationId(2)).unwrap();
+        let server2 = Server::new(ServerConfig {
+            config: Arc::clone(&gen2.config),
+            generation: gen2.id,
+        });
+        server2.prewarm_primary();
+        assert!(server2.warm.held() <= 1);
     }
 }
