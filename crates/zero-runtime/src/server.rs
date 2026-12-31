@@ -498,6 +498,7 @@ impl InboundRuntime {
             zero_config::Transport::Raw => None,
             zero_config::Transport::WebSocket(w)
             | zero_config::Transport::HttpUpgrade(w)
+            | zero_config::Transport::WebTunnel(w)
             | zero_config::Transport::Grpc(w)
             | zero_config::Transport::Xhttp(w) => Some(zero_transport::ws::WsConfig {
                 path: w.path.to_string(),
@@ -1914,13 +1915,48 @@ impl Server {
                         "Hysteria2 inbound requires certificate TLS",
                     ));
                 };
-                let endpoint = zero_transport::xhttp::h3_server_endpoint_obfuscated(
-                    addr,
-                    &tls.certificate,
-                    &tls.private_key,
-                    hysteria.obfs_password.as_deref(),
-                )
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+                let endpoint = if let Some(obfs) = hysteria.obfs_password.as_deref() {
+                    let tls_cfg = zero_security::server::server_config(
+                        &tls.certificate,
+                        &tls.private_key,
+                        &[Box::<str>::from("h3")],
+                    )
+                    .map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+                    })?;
+                    let crypto =
+                        h3_quinn::quinn::crypto::rustls::QuicServerConfig::try_from((*tls_cfg).clone())
+                            .map_err(|error| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    format!("Hysteria2 server TLS configuration: {error}"),
+                                )
+                            })?;
+                    let mut server_config =
+                        h3_quinn::quinn::ServerConfig::with_crypto(Arc::new(crypto));
+                    let mut transport = h3_quinn::quinn::TransportConfig::default();
+                    transport.max_concurrent_bidi_streams(1024u32.into());
+                    server_config.transport_config(Arc::new(transport));
+                    let salamander = zero_transport::salamander::Salamander::new(obfs)
+                        .map_err(|error| {
+                            std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+                        })?;
+                    zero_transport::hysteria2::bind_server_endpoint(
+                        addr,
+                        server_config,
+                        Some(&salamander),
+                    )?
+                } else {
+                    zero_transport::xhttp::h3_server_endpoint_obfuscated(
+                        addr,
+                        &tls.certificate,
+                        &tls.private_key,
+                        None,
+                    )
+                    .map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+                    })?
+                };
                 info!(tag = %inbound.tag, %addr, protocol = inbound.protocol.kind(), "listening");
                 let me = Arc::clone(&self);
                 let id = InboundId(idx as u32);
@@ -2530,7 +2566,9 @@ impl Server {
                     .await
                     .map(|(first, more)| (first, Some(more)))
                     .map_err(|error| format!("gRPC upgrade: {error}")),
-                zero_config::Transport::Raw | zero_config::Transport::Xhttp(_) => {
+                zero_config::Transport::Raw
+                | zero_config::Transport::Xhttp(_)
+                | zero_config::Transport::WebTunnel(_) => {
                     unreachable!("handled above")
                 }
             }
@@ -5365,7 +5403,16 @@ impl Server {
                     | OutboundProtocol::Hysteria2(_)
                     | OutboundProtocol::Tuic(_)
                     | OutboundProtocol::Juicity(_)
-                    | OutboundProtocol::AmneziaWireguard(_) => {
+                    | OutboundProtocol::AmneziaWireguard(_)
+                    | OutboundProtocol::Dnstt(_)
+                    | OutboundProtocol::Mtproto(_)
+                    | OutboundProtocol::Naive(_)
+                    | OutboundProtocol::Opera(_)
+                    | OutboundProtocol::Sstp(_)
+                    | OutboundProtocol::OpenVpn(_)
+                    | OutboundProtocol::Snowflake(_)
+                    | OutboundProtocol::Fluxcore(_)
+                    | OutboundProtocol::OpenRung(_) => {
                         let stream = self
                             .open_outbound(&outbound, &destination)
                             .await
@@ -5903,9 +5950,18 @@ impl Server {
                 .collect::<Vec<_>>();
             let tls = outbound::tls_params(&outbound.stream, &address.host_string())
                 .ok_or_else(|| "Juicity requires ordinary certificate TLS".to_string())?;
-            return zero_transport::juicity::exchange_udp(
+            let policy = zero_transport::juicity::JuicityTlsPolicy {
+                pinned_certchain_sha256: juicity
+                    .pinned_certchain_sha256
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                allow_insecure: juicity.allow_insecure || tls.insecure,
+            };
+            return zero_transport::juicity::exchange_udp_with_policy(
                 &addrs,
                 &tls,
+                &policy,
                 &juicity.uuid,
                 &juicity.password,
                 &datagram.destination,
@@ -5937,6 +5993,35 @@ impl Server {
                 &datagram.payload,
             )
             .await;
+        }
+        if let OutboundProtocol::Socks(socks) = &outbound.protocol {
+            if !socks.http {
+                let addrs = self
+                    .resolver()
+                    .resolve_address(&socks.address, self.resolver().settings().query_strategy)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let server = addrs
+                    .into_iter()
+                    .next()
+                    .map(|ip| SocketAddr::new(ip, socks.port))
+                    .ok_or_else(|| "SOCKS5 outbound resolved to no addresses".to_string())?;
+                let auth = socks
+                    .auth
+                    .as_ref()
+                    .map(|a| zero_transport::socks_udp::Socks5Auth {
+                        username: a.username.to_string(),
+                        password: a.password.to_string(),
+                    });
+                let assoc = zero_transport::socks_udp::Socks5UdpAssociation::associate(
+                    server,
+                    auth.as_ref(),
+                )
+                .await?;
+                return assoc
+                    .exchange(&datagram.destination, &datagram.payload, Duration::from_secs(5))
+                    .await;
+            }
         }
         let stream =
             outbound::connect_with_resolver(outbound, &datagram.destination, &self.resolver())
@@ -6700,7 +6785,16 @@ impl Server {
             | OutboundProtocol::Hysteria2(_)
             | OutboundProtocol::Tuic(_)
             | OutboundProtocol::Juicity(_)
-            | OutboundProtocol::AmneziaWireguard(_) => self
+            | OutboundProtocol::AmneziaWireguard(_)
+            | OutboundProtocol::Dnstt(_)
+            | OutboundProtocol::Mtproto(_)
+            | OutboundProtocol::Naive(_)
+            | OutboundProtocol::Opera(_)
+            | OutboundProtocol::Sstp(_)
+            | OutboundProtocol::OpenVpn(_)
+            | OutboundProtocol::Snowflake(_)
+            | OutboundProtocol::Fluxcore(_)
+            | OutboundProtocol::OpenRung(_) => self
                 .open_outbound(ob, destination)
                 .await
                 .map(|s| Some(outbound::strip_response(ob, s)))
@@ -6994,6 +7088,7 @@ impl Server {
                         &candidate.stream.transport,
                         zero_config::Transport::WebSocket(_)
                             | zero_config::Transport::HttpUpgrade(_)
+                            | zero_config::Transport::WebTunnel(_)
                             | zero_config::Transport::Grpc(_)
                             | zero_config::Transport::Xhttp(_)
                     ) && matches!(&candidate.stream.security, zero_config::Security::Tls(_))
@@ -8488,6 +8583,22 @@ fn replace_outbound_endpoint(outbound: &mut zero_config::Outbound, address: Addr
             config.address = address;
             config.port = port;
         }
+        OutboundProtocol::Mtproto(config) => {
+            config.address = address;
+            config.port = port;
+        }
+        OutboundProtocol::Naive(config) => {
+            config.address = address;
+            config.port = port;
+        }
+        OutboundProtocol::Sstp(config) => {
+            config.address = address;
+            config.port = port;
+        }
+        OutboundProtocol::OpenVpn(config) => {
+            config.address = address;
+            config.port = port;
+        }
         // AmneziaWG is a UDP peer configuration. Clean-IP substitution is a
         // CDN/TCP optimization and must not rewrite its authenticated peer
         // endpoint behind the caller's back. A SOCKS5 upstream is the user's
@@ -8497,6 +8608,11 @@ fn replace_outbound_endpoint(outbound: &mut zero_config::Outbound, address: Addr
         | OutboundProtocol::Psiphon(_)
         | OutboundProtocol::Tor(_)
         | OutboundProtocol::MasterDns(_)
+        | OutboundProtocol::Dnstt(_)
+        | OutboundProtocol::Opera(_)
+        | OutboundProtocol::Snowflake(_)
+        | OutboundProtocol::Fluxcore(_)
+        | OutboundProtocol::OpenRung(_)
         | OutboundProtocol::Freedom { .. }
         | OutboundProtocol::Blackhole { .. }
         | OutboundProtocol::Loopback { .. }
@@ -8515,6 +8631,7 @@ fn preserve_stream_host(stream: &mut zero_config::StreamSettings, host: &str) {
         zero_config::Transport::Raw => {}
         zero_config::Transport::WebSocket(config)
         | zero_config::Transport::HttpUpgrade(config)
+        | zero_config::Transport::WebTunnel(config)
         | zero_config::Transport::Grpc(config)
         | zero_config::Transport::Xhttp(config) => {
             if config.host.is_none() {

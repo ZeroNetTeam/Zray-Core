@@ -22,6 +22,8 @@ pub enum Transport {
     WebSocket(WebSocketConfig),
     HttpUpgrade(WebSocketConfig),
     Grpc(WebSocketConfig),
+    /// WebTunnel HTTP-upgrade covert stream over TLS.
+    WebTunnel(WebSocketConfig),
     /// XHTTP over HTTP/1.1, HTTP/2, or HTTP/3. HTTP/1.1 and HTTP/2 support the
     /// packet-up and stream-up split modes implemented by the carrier; HTTP/3
     /// supports stream-one, stream-up, and packet-up request streams.
@@ -35,6 +37,7 @@ impl Transport {
             Transport::WebSocket(_) => "ws",
             Transport::HttpUpgrade(_) => "httpupgrade",
             Transport::Grpc(_) => "grpc",
+            Transport::WebTunnel(_) => "webtunnel",
             Transport::Xhttp(_) => "xhttp",
         }
     }
@@ -51,11 +54,13 @@ impl Transport {
             // A WebSocket carrier hands back an HTTP wrapper, not the security
             // connection Vision needs to splice into, and Xray refuses REALITY
             // over WebSocket.
-            Transport::WebSocket(_) | Transport::HttpUpgrade(_) => CarrierCapabilities {
-                preserves_direct_stream: false,
-                supports_reality: false,
-                supports_vision: false,
-            },
+            Transport::WebSocket(_) | Transport::HttpUpgrade(_) | Transport::WebTunnel(_) => {
+                CarrierCapabilities {
+                    preserves_direct_stream: false,
+                    supports_reality: false,
+                    supports_vision: false,
+                }
+            }
             // gRPC is HTTP/2, which REALITY carries as it carries XHTTP's:
             // Xray accepts REALITY over TCP, XHTTP and gRPC.
             Transport::Grpc(_) => CarrierCapabilities {
@@ -422,6 +427,9 @@ pub struct Evasion {
     /// Optional keepalive shaping for a network that resets flows on a time
     /// threshold rather than a byte threshold (PLAN-01 §5.2).
     pub keepalive: Option<KeepaliveConfig>,
+    /// Optional named ClientHello shaping preset (`s01`..=`s12`) for direct/freedom
+    /// and TLS-bearing outbounds.
+    pub shaping_preset: Option<Box<str>>,
 }
 
 impl Evasion {
@@ -435,6 +443,7 @@ impl Evasion {
             || !self.udp_noise.is_empty()
             || self.sni_desync.is_some()
             || self.keepalive.is_some()
+            || self.shaping_preset.is_some()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -446,6 +455,7 @@ impl Evasion {
             && self.quic.is_none()
             && self.sni_desync.is_none()
             && self.keepalive.is_none()
+            && self.shaping_preset.is_none()
     }
 }
 
@@ -1287,6 +1297,24 @@ pub enum OutboundProtocol {
     /// runtime boundary because this protocol carries IP packets, not a byte
     /// stream.
     AmneziaWireguard(AmneziaWireguardConfig),
+    /// Pure-Rust `dnstt`-compatible DNS tunnel.
+    Dnstt(DnsttConfig),
+    /// Telegram MTProto / FakeTLS proxy (`tg://proxy` / `mtproto://`).
+    Mtproto(MtprotoConfig),
+    /// NaiveProxy HTTP/2 `CONNECT` padded stealth proxy.
+    Naive(NaiveConfig),
+    /// Opera VPN HTTPS `CONNECT` proxy.
+    Opera(OperaConfig),
+    /// MS-SSTP over TLS tunnel.
+    Sstp(SstpConfig),
+    /// OpenVPN profile / TCP or UDP transport.
+    OpenVpn(OpenVpnConfig),
+    /// Tor Snowflake pluggable-transport bridge configuration.
+    Snowflake(SnowflakeConfig),
+    /// Fluxcore multi-mode WireGuard / AmneziaWG / WG-TLS tunnel.
+    Fluxcore(FluxcoreConfig),
+    /// OpenRung uTLS-shaped relay transport.
+    OpenRung(OpenRungConfig),
 }
 
 impl OutboundProtocol {
@@ -1312,6 +1340,15 @@ impl OutboundProtocol {
             OutboundProtocol::Tuic(_) => "tuic",
             OutboundProtocol::Juicity(_) => "juicity",
             OutboundProtocol::AmneziaWireguard(_) => "amnezia-wg",
+            OutboundProtocol::Dnstt(_) => "dnstt",
+            OutboundProtocol::Mtproto(_) => "mtproto",
+            OutboundProtocol::Naive(_) => "naive",
+            OutboundProtocol::Opera(_) => "opera",
+            OutboundProtocol::Sstp(_) => "sstp",
+            OutboundProtocol::OpenVpn(_) => "openvpn",
+            OutboundProtocol::Snowflake(_) => "snowflake",
+            OutboundProtocol::Fluxcore(_) => "fluxcore",
+            OutboundProtocol::OpenRung(_) => "openrung",
         }
     }
 
@@ -1333,6 +1370,15 @@ impl OutboundProtocol {
                 | OutboundProtocol::Tuic(_)
                 | OutboundProtocol::Juicity(_)
                 | OutboundProtocol::AmneziaWireguard(_)
+                | OutboundProtocol::Dnstt(_)
+                | OutboundProtocol::Mtproto(_)
+                | OutboundProtocol::Naive(_)
+                | OutboundProtocol::Opera(_)
+                | OutboundProtocol::Sstp(_)
+                | OutboundProtocol::OpenVpn(_)
+                | OutboundProtocol::Snowflake(_)
+                | OutboundProtocol::Fluxcore(_)
+                | OutboundProtocol::OpenRung(_)
         )
     }
 }
@@ -1469,6 +1515,9 @@ pub struct ShadowsocksConfig {
     pub port: u16,
     pub method: ShadowsocksMethod,
     pub password: Box<str>,
+    /// Optional Outline prefix obfuscation (`none`, `tls_hello`, `post`, `get`,
+    /// `ssh`, or custom `hex:`/`raw:`/`pct:` spec).
+    pub outline_prefix: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2011,6 +2060,86 @@ pub struct JuicityConfig {
     pub port: u16,
     pub uuid: [u8; 16],
     pub password: Box<str>,
+    /// Optional SHA-256 certificate/chain pins (`pinned_certchain_sha256`).
+    pub pinned_certchain_sha256: Vec<Box<str>>,
+    /// Explicit opt-in to disable TLS certificate verification (default false).
+    pub allow_insecure: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsttConfig {
+    pub domain: Box<str>,
+    pub pubkey: Box<str>,
+    pub resolver: Option<Box<str>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MtprotoConfig {
+    pub address: Address,
+    pub port: u16,
+    pub secret: Box<str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NaiveConfig {
+    pub address: Address,
+    pub port: u16,
+    pub username: Option<Box<str>>,
+    pub password: Option<Box<str>>,
+    pub padding: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperaConfig {
+    pub region: Box<str>,
+    pub fake_sni: Option<Box<str>>,
+    pub override_host: Option<Box<str>>,
+    pub override_port: Option<u16>,
+    pub bootstrap_dns: Option<Box<str>>,
+    pub auth: Option<SocksCredential>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SstpConfig {
+    pub address: Address,
+    pub port: u16,
+    pub sni: Option<Box<str>>,
+    pub username: Option<Box<str>>,
+    pub password: Option<Box<str>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenVpnConfig {
+    pub address: Address,
+    pub port: u16,
+    pub proto: Box<str>,
+    pub profile_ovpn: Option<Box<str>>,
+    pub sni: Option<Box<str>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnowflakeConfig {
+    pub bridge_line: Box<str>,
+    pub front: Option<Box<str>>,
+    pub ice_servers: Vec<Box<str>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FluxcoreConfig {
+    pub mode: Box<str>,
+    pub address: Option<Address>,
+    pub port: Option<u16>,
+    pub sni: Option<Box<str>>,
+    pub wg_config: Option<Box<str>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenRungConfig {
+    pub relay: Box<str>,
+    pub address: Option<Address>,
+    pub port: Option<u16>,
+    pub upstream: Option<Box<str>>,
+    pub sni: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2816,6 +2945,117 @@ impl Outbound {
             }
         }
 
+        if let OutboundProtocol::Dnstt(d) = &self.protocol {
+            let domain = d.domain.trim();
+            if domain.is_empty() || !domain.contains('.') {
+                return Err(format!(
+                    "outbound {}: DNSTT domain must be a valid FQDN",
+                    self.tag
+                ));
+            }
+            let pk = d.pubkey.trim();
+            if pk.len() != 64 || !pk.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "outbound {}: DNSTT pubkey must be 64 hex characters",
+                    self.tag
+                ));
+            }
+        }
+        if let OutboundProtocol::Mtproto(m) = &self.protocol {
+            if m.port == 0 || m.secret.trim().is_empty() {
+                return Err(format!(
+                    "outbound {}: MTProto requires a non-zero port and secret",
+                    self.tag
+                ));
+            }
+        }
+        if let OutboundProtocol::Naive(n) = &self.protocol {
+            if n.port == 0 {
+                return Err(format!(
+                    "outbound {}: NaiveProxy port must be non-zero",
+                    self.tag
+                ));
+            }
+            if n.username.is_some() != n.password.is_some() {
+                return Err(format!(
+                    "outbound {}: NaiveProxy username and password must both be set",
+                    self.tag
+                ));
+            }
+        }
+        if let OutboundProtocol::Opera(o) = &self.protocol {
+            if !matches!(
+                o.region.trim().to_ascii_uppercase().as_str(),
+                "EU" | "AS" | "AM" | ""
+            ) {
+                return Err(format!(
+                    "outbound {}: Opera region must be EU, AS, or AM",
+                    self.tag
+                ));
+            }
+            if o.override_port == Some(0) {
+                return Err(format!(
+                    "outbound {}: Opera override_port must be in 1..=65535",
+                    self.tag
+                ));
+            }
+        }
+        if let OutboundProtocol::Sstp(s) = &self.protocol {
+            if s.port == 0 {
+                return Err(format!("outbound {}: SSTP port must be non-zero", self.tag));
+            }
+        }
+        if let OutboundProtocol::OpenVpn(o) = &self.protocol {
+            if o.port == 0 {
+                return Err(format!(
+                    "outbound {}: OpenVPN port must be non-zero",
+                    self.tag
+                ));
+            }
+            if !matches!(
+                o.proto.trim().to_ascii_lowercase().as_str(),
+                "tcp" | "udp" | ""
+            ) {
+                return Err(format!(
+                    "outbound {}: OpenVPN proto must be tcp or udp",
+                    self.tag
+                ));
+            }
+        }
+        if let OutboundProtocol::Snowflake(s) = &self.protocol {
+            if s.bridge_line.trim().is_empty() {
+                return Err(format!(
+                    "outbound {}: Snowflake requires a bridge line",
+                    self.tag
+                ));
+            }
+        }
+        if let OutboundProtocol::Fluxcore(f) = &self.protocol {
+            if !matches!(
+                f.mode.trim().to_ascii_lowercase().as_str(),
+                "auto" | "wg" | "awg" | "wg_tls" | "wg-tls" | ""
+            ) {
+                return Err(format!(
+                    "outbound {}: Fluxcore mode must be auto, wg, awg, or wg_tls",
+                    self.tag
+                ));
+            }
+            if f.port == Some(0) {
+                return Err(format!(
+                    "outbound {}: Fluxcore port must be non-zero",
+                    self.tag
+                ));
+            }
+        }
+        if let OutboundProtocol::OpenRung(r) = &self.protocol {
+            if r.port == Some(0) {
+                return Err(format!(
+                    "outbound {}: OpenRung port must be non-zero",
+                    self.tag
+                ));
+            }
+        }
+
         if let Security::Reality(r) = &self.stream.security {
             if !r.fingerprint.supports_reality() {
                 return Err(format!(
@@ -2884,6 +3124,23 @@ impl Outbound {
             OutboundProtocol::Tuic(t) => Some((t.address.clone(), t.port)),
             OutboundProtocol::Juicity(j) => Some((j.address.clone(), j.port)),
             OutboundProtocol::AmneziaWireguard(w) => Some((w.address.clone(), w.port)),
+            OutboundProtocol::Mtproto(m) => Some((m.address.clone(), m.port)),
+            OutboundProtocol::Naive(n) => Some((n.address.clone(), n.port)),
+            OutboundProtocol::Sstp(s) => Some((s.address.clone(), s.port)),
+            OutboundProtocol::OpenVpn(o) => Some((o.address.clone(), o.port)),
+            OutboundProtocol::Opera(o) => o
+                .override_host
+                .as_deref()
+                .filter(|h| !h.trim().is_empty())
+                .map(|h| (Address::parse_host(h), o.override_port.unwrap_or(443))),
+            OutboundProtocol::Fluxcore(f) => f
+                .address
+                .clone()
+                .zip(f.port),
+            OutboundProtocol::OpenRung(r) => r
+                .address
+                .clone()
+                .zip(r.port),
             _ => None,
         }
     }

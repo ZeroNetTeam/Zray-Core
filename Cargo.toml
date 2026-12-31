@@ -20,6 +20,7 @@ members = [
     "crates/zero-masterdns",
     "crates/zero-provision",
     "crates/zero-psiphon",
+    "crates/zero-engines",
     # Allocation counts for the framed read paths. A workspace member so it
     # resolves the same dependency versions as the code it measures, and so its
     # release profile is the shipped one.

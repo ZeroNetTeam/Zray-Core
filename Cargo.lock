@@ -7574,6 +7574,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "zero-engines"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "zero-config",
+ "zero-dns",
+]
+
+[[package]]
 name = "zero-evasion"
 version = "0.1.0"
 dependencies = [
@@ -7770,6 +7781,7 @@ dependencies = [
  "zero-config",
  "zero-core",
  "zero-dns",
+ "zero-engines",
  "zero-evasion",
  "zero-masterdns",
  "zero-net",
@@ -8035,6 +8047,8 @@ dependencies = [
  "x509-parser",
  "zero-config",
  "zero-core",
+ "zero-dns",
+ "zero-engines",
  "zero-net",
  "zero-protocol",
  "zero-router",

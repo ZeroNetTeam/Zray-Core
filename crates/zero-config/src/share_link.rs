@@ -172,6 +172,20 @@ fn parse_link_inner(link: &str) -> Result<ShareLink, String> {
         "wireguard" | "wg" => parse_wireguard(rest),
         "warp" => parse_warp_link(rest),
         "direct" => parse_direct(rest),
+        "dnstt" => parse_dnstt(rest),
+        "mtproto" => parse_mtproto(rest),
+        "tg" => parse_tg_proxy(rest),
+        "https" | "http" if rest.to_ascii_lowercase().starts_with("t.me/proxy?") => {
+            parse_tme_proxy(rest)
+        }
+        "naive+https" | "naive" => parse_naive(rest),
+        "sstp" => parse_sstp(rest),
+        "shadowtls" => parse_shadowtls(rest),
+        "opera" => parse_opera(rest),
+        "openvpn" | "ovpn" => parse_openvpn(rest),
+        "snowflake" => parse_snowflake(rest),
+        "fluxcore" => parse_fluxcore(rest),
+        "openrung" => parse_openrung(rest),
         _ => Err(format!("unsupported share link scheme {scheme:?}")),
     }
 }
@@ -369,6 +383,12 @@ fn parse_shadowsocks(rest: &str) -> Result<ShareLink, String> {
         return Err("Shadowsocks password must not be empty".into());
     }
     p.credential = password.to_string();
+    let outline_prefix = p
+        .query
+        .get("prefix")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(Box::from);
     let outbound = Outbound {
         tag: Arc::from("proxy"),
         protocol: OutboundProtocol::Shadowsocks(ShadowsocksConfig {
@@ -376,6 +396,7 @@ fn parse_shadowsocks(rest: &str) -> Result<ShareLink, String> {
             port: p.port,
             method,
             password: p.credential.into(),
+            outline_prefix,
         }),
         stream: StreamSettings::default(),
         mux: MuxConfig::default(),
@@ -902,8 +923,14 @@ fn parse_direct(rest: &str) -> Result<ShareLink, String> {
         Some("decoy") => Some(SniDesyncConfig::decoy()),
         Some(other) => return Err(format!("unknown direct hide mode {other:?}")),
     };
+    evasion.shaping_preset = query
+        .get("shaping")
+        .or_else(|| query.get("preset"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "auto" && s != "none")
+        .map(Box::from);
     if evasion.is_empty() {
-        return Err("a direct link needs hide= (auto, urgent, record, empty, tfo, decoy) or fm= (the fragment settings as finalmask JSON)".into());
+        return Err("a direct link needs hide= (auto, urgent, record, empty, tfo, decoy), shaping= (s01..s12), or fm= (the fragment settings as finalmask JSON)".into());
     }
     let outbound = Outbound {
         tag: Arc::from("proxy"),
@@ -1077,6 +1104,19 @@ fn parse_juicity(rest: &str) -> Result<ShareLink, String> {
             key_log_file: None,
         });
     }
+    let pinned_certchain_sha256: Vec<Box<str>> = p
+        .query
+        .get("pinned_certchain_sha256")
+        .or_else(|| p.query.get("pcs"))
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Box::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let allow_insecure = link_insecure(&p.query);
     let outbound = Outbound {
         tag: Arc::from("proxy"),
         protocol: OutboundProtocol::Juicity(JuicityConfig {
@@ -1084,6 +1124,8 @@ fn parse_juicity(rest: &str) -> Result<ShareLink, String> {
             port: p.port,
             uuid,
             password: password.into(),
+            pinned_certchain_sha256,
+            allow_insecure,
         }),
         stream,
         mux: MuxConfig::default(),
@@ -1092,6 +1134,452 @@ fn parse_juicity(rest: &str) -> Result<ShareLink, String> {
     Ok(ShareLink {
         link: String::new(),
         remark: p.remark,
+        outbound,
+    })
+}
+
+fn parse_dnstt(rest: &str) -> Result<ShareLink, String> {
+    let (body, remark) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority, query_str) = body.split_once('?').unwrap_or((body, ""));
+    let (pubkey, domain) = authority
+        .split_once('@')
+        .ok_or_else(|| "dnstt link must be dnstt://<64-hex-pubkey>@<domain>".to_string())?;
+    let query = parse_query(query_str);
+    let resolver = query
+        .get("resolver")
+        .or_else(|| query.get("doh"))
+        .or_else(|| query.get("dot"))
+        .or_else(|| query.get("udp"))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| Box::from(s.trim()));
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Dnstt(DnsttConfig {
+            domain: domain.trim().trim_end_matches('.').to_ascii_lowercase().into(),
+            pubkey: pubkey.trim().to_ascii_lowercase().into(),
+            resolver,
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
+        outbound,
+    })
+}
+
+fn parse_mtproto(rest: &str) -> Result<ShareLink, String> {
+    let p = split_link(rest)?;
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Mtproto(MtprotoConfig {
+            address: Address::parse_host(p.host),
+            port: p.port,
+            secret: p.credential.into(),
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: p.remark,
+        outbound,
+    })
+}
+
+fn parse_tg_proxy(rest: &str) -> Result<ShareLink, String> {
+    let body = rest
+        .strip_prefix("proxy?")
+        .or_else(|| rest.strip_prefix("PROXY?"))
+        .ok_or_else(|| "tg:// link must be tg://proxy?server=...&port=...&secret=...".to_string())?;
+    parse_mtproto_query(body)
+}
+
+fn parse_tme_proxy(rest: &str) -> Result<ShareLink, String> {
+    let (_, query_str) = rest
+        .split_once('?')
+        .ok_or_else(|| "t.me/proxy link is missing query parameters".to_string())?;
+    parse_mtproto_query(query_str)
+}
+
+fn parse_mtproto_query(query_str: &str) -> Result<ShareLink, String> {
+    let (body, remark) = query_str.split_once('#').unwrap_or((query_str, ""));
+    let query = parse_query(body);
+    let server = query
+        .get("server")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "MTProto link missing server".to_string())?;
+    let port: u16 = query
+        .get("port")
+        .ok_or_else(|| "MTProto link missing port".to_string())?
+        .parse()
+        .map_err(|_| "MTProto link has invalid port".to_string())?;
+    let secret = query
+        .get("secret")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "MTProto link missing secret".to_string())?;
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Mtproto(MtprotoConfig {
+            address: Address::parse_host(server),
+            port,
+            secret: secret.trim().into(),
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
+        outbound,
+    })
+}
+
+fn parse_naive(rest: &str) -> Result<ShareLink, String> {
+    let (body, remark) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority, query_str) = body.split_once('?').unwrap_or((body, ""));
+    let query = parse_query(query_str);
+    let (cred, host_port) = match authority.rsplit_once('@') {
+        Some((c, hp)) => (Some(c), hp),
+        None => (None, authority),
+    };
+    let host_port = host_port
+        .split_once('/')
+        .map_or(host_port, |(hp, _)| hp);
+    let (host, port) = zero_core::address::split_host_port(host_port)
+        .unwrap_or((host_port, 443));
+    let (username, password) = match cred {
+        Some(c) => {
+            let decoded = decode(c);
+            let (u, p) = decoded
+                .split_once(':')
+                .ok_or_else(|| "NaiveProxy credential must be user:pass".to_string())?;
+            (Some(Box::from(u)), Some(Box::from(p)))
+        }
+        None => (None, None),
+    };
+    let padding = query
+        .get("padding")
+        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .unwrap_or(true);
+    let sni = query
+        .get("sni")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .unwrap_or(host);
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Naive(NaiveConfig {
+            address: Address::parse_host(host),
+            port,
+            username,
+            password,
+            padding,
+        }),
+        stream: StreamSettings {
+            security: Security::Tls(TlsConfig {
+                server_name: Some(Arc::from(sni)),
+                alpn: vec![Box::from("h2")],
+                allow_insecure: link_insecure(&query),
+                ..TlsConfig::default()
+            }),
+            ..StreamSettings::default()
+        },
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
+        outbound,
+    })
+}
+
+fn parse_sstp(rest: &str) -> Result<ShareLink, String> {
+    let (body, remark) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority, query_str) = body.split_once('?').unwrap_or((body, ""));
+    let query = parse_query(query_str);
+    let (cred, host_port) = match authority.rsplit_once('@') {
+        Some((c, hp)) => (Some(c), hp),
+        None => (None, authority),
+    };
+    let host_port = host_port.split_once('/').map_or(host_port, |(hp, _)| hp);
+    let (host, port) = zero_core::address::split_host_port(host_port).unwrap_or((host_port, 443));
+    let (username, password) = match cred {
+        Some(c) => {
+            let decoded = decode(c);
+            match decoded.split_once(':') {
+                Some((u, p)) => (Some(Box::from(u)), Some(Box::from(p))),
+                None => (Some(Box::from(decoded)), Some(Box::from(""))),
+            }
+        }
+        None => (
+            query.get("user").cloned().map(String::into_boxed_str),
+            query.get("pass").cloned().map(String::into_boxed_str),
+        ),
+    };
+    let sni = query
+        .get("sni")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .map(String::into_boxed_str);
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Sstp(SstpConfig {
+            address: Address::parse_host(host),
+            port,
+            sni,
+            username,
+            password,
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
+        outbound,
+    })
+}
+
+/// Parse `shadowtls://[base64(password) | password]@host:port?sni=...&method=...&ss_password=...&version=3#name`.
+fn parse_shadowtls(rest: &str) -> Result<ShareLink, String> {
+    let p = split_link(rest)?;
+    if let Some(version) = p.query.get("version").filter(|v| !v.is_empty()) {
+        if version != "3" {
+            return Err(format!("only ShadowTLS v3 is supported, got version {version:?}"));
+        }
+    }
+    let stls_password = if let Some(bytes) = decode_base64_any(&p.credential) {
+        String::from_utf8(bytes)
+            .ok()
+            .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+            .unwrap_or_else(|| p.credential.clone())
+    } else {
+        p.credential.clone()
+    };
+    let sni = p
+        .query
+        .get("sni")
+        .or_else(|| p.query.get("host"))
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "shadowtls:// link requires sni=<decoy-domain>".to_string())?;
+    let method_str = p
+        .query
+        .get("method")
+        .map(String::as_str)
+        .unwrap_or("2022-blake3-aes-128-gcm");
+    let method = ShadowsocksMethod::parse(method_str)
+        .ok_or_else(|| format!("unsupported shadowsocks method {method_str:?} for shadowtls"))?;
+    let ss_password = p
+        .query
+        .get("ss_password")
+        .or_else(|| p.query.get("password"))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.as_str())
+        .unwrap_or(stls_password.as_str());
+    let alpn = p
+        .query
+        .get("alpn")
+        .map(|a| parse_alpn(a))
+        .unwrap_or_default();
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Shadowsocks(ShadowsocksConfig {
+            address: Address::parse_host(p.host),
+            port: p.port,
+            method,
+            password: Box::from(ss_password),
+            outline_prefix: None,
+        }),
+        stream: StreamSettings {
+            transport: Transport::Raw,
+            security: Security::ShadowTls(ShadowTlsConfig {
+                password: Arc::from(stls_password),
+                server_name: Arc::from(sni.trim()),
+                alpn,
+            }),
+            ..StreamSettings::default()
+        },
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: p.remark,
+        outbound,
+    })
+}
+
+fn parse_opera(rest: &str) -> Result<ShareLink, String> {
+    let (body, remark) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority, query_str) = body.split_once('?').unwrap_or((body, ""));
+    let query = parse_query(query_str);
+    let region = if !authority.trim().is_empty() {
+        authority.trim().to_ascii_uppercase()
+    } else {
+        query
+            .get("region")
+            .map(|r| r.to_ascii_uppercase())
+            .unwrap_or_else(|| "EU".into())
+    };
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Opera(OperaConfig {
+            region: region.into(),
+            fake_sni: query.get("sni").cloned().filter(|s| !s.is_empty()).map(Box::from),
+            override_host: query.get("host").cloned().filter(|s| !s.is_empty()).map(Box::from),
+            override_port: query.get("port").and_then(|p| p.parse::<u16>().ok()),
+            bootstrap_dns: query.get("dns").cloned().filter(|s| !s.is_empty()).map(Box::from),
+            auth: None,
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
+        outbound,
+    })
+}
+
+fn parse_openvpn(rest: &str) -> Result<ShareLink, String> {
+    let (body, remark) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority, query_str) = body.split_once('?').unwrap_or((body, ""));
+    let query = parse_query(query_str);
+    let (host, port) = zero_core::address::split_host_port(authority).unwrap_or((authority, 1194));
+    let proto = query
+        .get("proto")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "tcp".into());
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::OpenVpn(OpenVpnConfig {
+            address: Address::parse_host(host),
+            port,
+            proto: proto.into(),
+            profile_ovpn: query.get("profile").cloned().filter(|s| !s.is_empty()).map(Box::from),
+            sni: query.get("sni").cloned().filter(|s| !s.is_empty()).map(Box::from),
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
+        outbound,
+    })
+}
+
+fn parse_snowflake(rest: &str) -> Result<ShareLink, String> {
+    let (body, remark) = rest.split_once('#').unwrap_or((rest, ""));
+    let (bridge_part, query_str) = body.split_once('?').unwrap_or((body, ""));
+    let query = parse_query(query_str);
+    let bridge_line = query
+        .get("bridge")
+        .cloned()
+        .unwrap_or_else(|| decode(bridge_part));
+    let ice_servers = query
+        .get("ice")
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(Box::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Snowflake(SnowflakeConfig {
+            bridge_line: bridge_line.into(),
+            front: query.get("front").cloned().filter(|s| !s.is_empty()).map(Box::from),
+            ice_servers,
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
+        outbound,
+    })
+}
+
+fn parse_fluxcore(rest: &str) -> Result<ShareLink, String> {
+    let (body, remark) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority, query_str) = body.split_once('?').unwrap_or((body, ""));
+    let query = parse_query(query_str);
+    let (address, port) = if authority.trim().is_empty() {
+        (None, None)
+    } else if let Some((h, p)) = zero_core::address::split_host_port(authority) {
+        (Some(Address::parse_host(h)), Some(p))
+    } else {
+        (Some(Address::parse_host(authority)), Some(443))
+    };
+    let mode = query
+        .get("mode")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "auto".into());
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Fluxcore(FluxcoreConfig {
+            mode: mode.into(),
+            address,
+            port,
+            sni: query.get("sni").cloned().filter(|s| !s.is_empty()).map(Box::from),
+            wg_config: query.get("wg").cloned().filter(|s| !s.is_empty()).map(Box::from),
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
+        outbound,
+    })
+}
+
+fn parse_openrung(rest: &str) -> Result<ShareLink, String> {
+    let (body, remark) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority, query_str) = body.split_once('?').unwrap_or((body, ""));
+    let query = parse_query(query_str);
+    let (address, port) = if authority.trim().is_empty() {
+        (None, None)
+    } else if let Some((h, p)) = zero_core::address::split_host_port(authority) {
+        (Some(Address::parse_host(h)), Some(p))
+    } else {
+        (Some(Address::parse_host(authority)), Some(443))
+    };
+    let relay = query
+        .get("relay")
+        .cloned()
+        .unwrap_or_else(|| authority.to_string());
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::OpenRung(OpenRungConfig {
+            relay: relay.into(),
+            address,
+            port,
+            upstream: query.get("upstream").cloned().filter(|s| !s.is_empty()).map(Box::from),
+            sni: query.get("sni").cloned().filter(|s| !s.is_empty()).map(Box::from),
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
         outbound,
     })
 }
@@ -1213,6 +1701,7 @@ fn build_stream(q: &BTreeMap<String, String>, host: &str) -> Result<StreamSettin
         "" | "tcp" | "raw" => Transport::Raw,
         "ws" => Transport::WebSocket(build_ws(q)),
         "httpupgrade" => Transport::HttpUpgrade(build_ws(q)),
+        "webtunnel" => Transport::WebTunnel(build_ws(q)),
         "grpc" => {
             // Query keys are lower-cased by `parse_query`, so the link's
             // `serviceName` arrives as `servicename`. The path is built the

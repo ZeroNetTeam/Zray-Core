@@ -10,6 +10,7 @@ const VERSION: &str = match option_env!("ZRAY_APP_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
+mod engines_cmd;
 mod tide;
 mod tools;
 
@@ -31,6 +32,8 @@ fn main() -> Result<()> {
         }
         "preset" => cmd_preset(&args[1..]),
         "assets" => cmd_assets(&args[1..]),
+        "engines" => engines_cmd::run_engines(&args[1..]),
+        "gamedns" => engines_cmd::run_gamedns(&args[1..]),
         "zerov1" | "tide" => tide::run(&args[1..]),
         "version" | "-version" | "--version" | "-V" => {
             // v2rayA expects the output to have at least two fields, with fields[0] matching "V2RAY" or "XRAY"
@@ -68,6 +71,10 @@ fn print_usage() {
                               Download and validate the config\'s rule sets\n  \
          zray assets check <file>\n  \
                               Report cached rule-set health without fetching\n  \
+         zray engines list|json|validate <file>\n  \
+                              Inspect or validate the 31-variant ZeroNet engine catalog\n  \
+         zray gamedns [--port 10853]\n  \
+                              Race Game DNS resolvers and run local UDP DNS proxy\n  \
          zray zerov1 init --host <domain> (--cert F --key F | --behind-proxy PORT | --reality SITE)\n  \
                               Set up a ZeroV1 server: config, first user, link and QR\n  \
          zray zerov1 add <config> <name>\n  \

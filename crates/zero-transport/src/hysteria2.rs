@@ -648,6 +648,38 @@ pub struct Acceptor {
     sender: tokio::sync::mpsc::Sender<Result<Accepted, String>>,
 }
 
+/// Wrap a bound UDP socket with optional Salamander obfuscation/de-obfuscation
+/// and construct a QUIC server endpoint for Hysteria2 inbounds.
+pub fn wrap_server_socket(
+    socket: std::net::UdpSocket,
+    server_config: h3_quinn::quinn::ServerConfig,
+    salamander: Option<&crate::salamander::Salamander>,
+) -> std::io::Result<h3_quinn::quinn::Endpoint> {
+    use h3_quinn::quinn::Runtime;
+    let mut wrapped = h3_quinn::quinn::TokioRuntime.wrap_udp_socket(socket)?;
+    if let Some(salamander) = salamander {
+        wrapped = crate::salamander::ObfuscatedSocket::wrap(wrapped, salamander.clone());
+    }
+    h3_quinn::quinn::Endpoint::new_with_abstract_socket(
+        h3_quinn::quinn::EndpointConfig::default(),
+        Some(server_config),
+        wrapped,
+        Arc::new(h3_quinn::quinn::TokioRuntime),
+    )
+}
+
+/// Bind a UDP socket on `bind` and return a Hysteria2 server QUIC endpoint,
+/// optionally wrapping every inbound/outbound UDP datagram with Salamander.
+pub fn bind_server_endpoint(
+    bind: SocketAddr,
+    server_config: h3_quinn::quinn::ServerConfig,
+    salamander: Option<&crate::salamander::Salamander>,
+) -> std::io::Result<h3_quinn::quinn::Endpoint> {
+    let socket = std::net::UdpSocket::bind(bind)?;
+    zero_core::platform::protect_socket(&socket)?;
+    wrap_server_socket(socket, server_config, salamander)
+}
+
 impl Acceptor {
     pub fn new(endpoint: h3_quinn::quinn::Endpoint) -> Self {
         let (sender, accepted) = tokio::sync::mpsc::channel(ACCEPT_QUEUE);
@@ -657,6 +689,17 @@ impl Acceptor {
             accepted,
             sender,
         }
+    }
+
+    /// Bind a Hysteria2 inbound endpoint directly with optional Salamander
+    /// UDP obfuscation/de-obfuscation.
+    pub fn bind(
+        bind: SocketAddr,
+        server_config: h3_quinn::quinn::ServerConfig,
+        salamander: Option<&crate::salamander::Salamander>,
+    ) -> std::io::Result<Self> {
+        let endpoint = bind_server_endpoint(bind, server_config, salamander)?;
+        Ok(Self::new(endpoint))
     }
 
     /// Answer visitors who are not Hysteria2 clients as the website
@@ -961,5 +1004,109 @@ mod tests {
         let mut frame = encode_udp_datagram(1, 1, &destination, b"part").unwrap();
         frame[7] = 2;
         assert!(decode_udp_datagram(&frame).is_err());
+    }
+
+    const TEST_CA_PEM: &[u8] =
+        include_bytes!("../../zero-runtime/tests/fixtures/loopback-ca.pem");
+    const TEST_CERT_PEM: &[u8] =
+        include_bytes!("../../zero-runtime/tests/fixtures/loopback-cert.pem");
+    const TEST_KEY_PEM: &[u8] =
+        include_bytes!("../../zero-runtime/tests/fixtures/loopback-key.pem");
+
+    #[tokio::test]
+    async fn hysteria2_inbound_accepts_salamander_obfuscated_tcp_and_udp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let sal = crate::salamander::Salamander::new("hysteria-obfs-pw").unwrap();
+        let mut server_tls =
+            (*zero_security::server::server_config(TEST_CERT_PEM, TEST_KEY_PEM, &["h3".into()])
+                .unwrap())
+            .clone();
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_srv = h3_quinn::quinn::ServerConfig::with_crypto(Arc::new(
+            h3_quinn::quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
+        ));
+        let endpoint = bind_server_endpoint(
+            "127.0.0.1:0".parse().unwrap(),
+            quic_srv,
+            Some(&sal),
+        )
+        .unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let mut acceptor = Acceptor::new(endpoint);
+        let passwords: Arc<[Box<str>]> = Arc::from(vec!["hy2-pass".into()]);
+
+        let srv = tokio::spawn(async move {
+            let mut tcp_done = false;
+            let mut udp_done = false;
+            while !(tcp_done && udp_done) {
+                match acceptor.accept(&passwords).await {
+                    Ok(Some(Accepted::Tcp { mut stream, .. })) => {
+                        let mut buf = [0u8; 10];
+                        stream.read_exact(&mut buf).await.unwrap();
+                        assert_eq!(&buf, b"sal-tcp-ok");
+                        stream.write_all(b"sal-tcp-re").await.unwrap();
+                        stream.flush().await.unwrap();
+                        tcp_done = true;
+                    }
+                    Ok(Some(Accepted::Udp {
+                        connection,
+                        session_id,
+                        packet_id,
+                        destination,
+                        payload,
+                        ..
+                    })) => {
+                        assert_eq!(&payload, b"sal-udp");
+                        let reply =
+                            encode_udp_datagram(session_id, packet_id, &destination, b"udp-ack")
+                                .unwrap();
+                        connection.send_datagram(Bytes::from(reply)).unwrap();
+                        udp_done = true;
+                    }
+                    Ok(None) => break,
+                    Err(_) => continue,
+                }
+            }
+        });
+
+        let tls = zero_security::TlsParams::new("zray.test")
+            .with_extra_roots(vec![TEST_CA_PEM.to_vec()]);
+        let client_shape = QuicShape {
+            salamander: Some(sal),
+            ..QuicShape::default()
+        };
+        let tcp_dst = Destination::tcp(zero_core::Address::domain("example.com"), 443);
+        let mut stream = connect(&[addr], &tls, "hy2-pass", &client_shape, &tcp_dst)
+            .await
+            .expect("matching salamander password connects");
+        stream.write_all(b"sal-tcp-ok").await.unwrap();
+        let mut reply = [0u8; 10];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"sal-tcp-re");
+
+        let udp_dst = Destination::udp(zero_core::Address::domain("dns.example"), 53);
+        let (_src, udp_reply) =
+            exchange_udp(&[addr], &tls, "hy2-pass", &client_shape, &udp_dst, b"sal-udp")
+                .await
+                .unwrap();
+        assert_eq!(&udp_reply, b"udp-ack");
+
+        // Wrong Salamander password must fail to connect.
+        let wrong_shape = QuicShape {
+            salamander: Some(crate::salamander::Salamander::new("wrong-obfs-pw").unwrap()),
+            ..QuicShape::default()
+        };
+        assert!(
+            timeout(
+                Duration::from_secs(6),
+                connect(&[addr], &tls, "hy2-pass", &wrong_shape, &tcp_dst),
+            )
+            .await
+            .is_ok_and(|res| res.is_err()),
+            "wrong salamander password must not connect"
+        );
+
+        let _ = timeout(Duration::from_secs(3), srv).await;
+        crate::quic_pool::close_all_to(addr);
     }
 }

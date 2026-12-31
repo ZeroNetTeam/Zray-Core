@@ -691,10 +691,34 @@ fn shaped_with(
             (None, ..) => {}
         }
     }
+    // Apply a named ClientHello shaping preset (`s01`..=`s12`) when configured
+    // and no explicit low-level fragment mask overrides it.
+    let evasion = &stream.evasion;
+    if let Some(code) = evasion.shaping_preset.as_deref() {
+        if let Some(preset) = zero_evasion::shaping_presets::preset_by_code(code) {
+            if preset.empty_record_prefix {
+                return boxed(zero_evasion::EmptyRecordStream::new(tcp));
+            }
+            if preset.record_version.is_some() {
+                *hello_version = Some(ODD_HELLO_VERSION);
+                return boxed(zero_evasion::RecordVersionStream::new(tcp));
+            }
+            if preset.use_urgent_oob && zero_evasion::urgent::supported() {
+                return boxed(zero_evasion::UrgentStream::new(tcp));
+            }
+            if let Some(decoy) = preset.decoy {
+                if decoy.sendable() {
+                    return boxed(zero_evasion::DecoyStream::new(tcp, decoy));
+                }
+            }
+            if let Some(fragment) = preset.fragment {
+                return boxed(FragmentStream::new(tcp, fragment));
+            }
+        }
+    }
     // Two masks stack as they do in Xray: the one underneath cuts up what
     // the one on top writes (an empty record and a re-framed hello in one
     // write, then split across TCP segments, is the pairing in use).
-    let evasion = &stream.evasion;
     match (&evasion.tcp_fragment, &evasion.tcp_fragment_under) {
         (Some(top), Some(under)) => boxed(FragmentStream::new(
             FragmentStream::new(tcp, fragment_policy(under)),
@@ -897,6 +921,9 @@ pub async fn connect(outbound: &Outbound, destination: &Destination) -> Result<B
     if let OutboundProtocol::MasterDns(masterdns) = &outbound.protocol {
         return crate::masterdns::connect(masterdns, destination).await;
     }
+    if let Some(result) = crate::engines::try_connect_protocol(outbound, destination, None).await {
+        return result;
+    }
     let (address, port) = outbound.endpoint().ok_or_else(|| {
         Failure::new(FailureKind::LocalPolicy, Stage::Resolving)
             .with_detail(format!("outbound {} has no endpoint", outbound.tag))
@@ -929,6 +956,11 @@ pub async fn connect_with_resolver(
     }
     if let OutboundProtocol::MasterDns(masterdns) = &outbound.protocol {
         return crate::masterdns::connect(masterdns, destination).await;
+    }
+    if let Some(result) =
+        crate::engines::try_connect_protocol(outbound, destination, Some(resolver)).await
+    {
+        return result;
     }
     let (address, port) = outbound.endpoint().ok_or_else(|| {
         Failure::new(FailureKind::LocalPolicy, Stage::Resolving)
@@ -1192,9 +1224,18 @@ async fn connect_resolved(
         }
         // Boxed: this future's state would otherwise sit in this function's
         // frame, and chained dialers nest frames (see the dialer-proxy tests).
-        return Box::pin(zero_transport::juicity::connect(
+        let policy = zero_transport::juicity::JuicityTlsPolicy {
+            pinned_certchain_sha256: juicity
+                .pinned_certchain_sha256
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            allow_insecure: juicity.allow_insecure || tls.insecure,
+        };
+        return Box::pin(zero_transport::juicity::connect_with_policy(
             &addrs,
             &tls,
+            &policy,
             &juicity.uuid,
             &juicity.password,
             destination,
@@ -2593,6 +2634,24 @@ pub(crate) async fn open_carrier(
                 })?;
             Ok(boxed(s))
         }
+        Transport::WebTunnel(w) => {
+            let host = w.host.as_deref().unwrap_or(fallback_host);
+            let mut wt_cfg = zero_transport::webtunnel::WebTunnelConfig::new(host, w.path.as_ref());
+            if let Some(ua) = w
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.as_ref())
+            {
+                wt_cfg = wt_cfg.with_user_agent(ua);
+            }
+            zero_transport::webtunnel::connect(secured, &wt_cfg)
+                .await
+                .map_err(|error| {
+                    Failure::new(FailureKind::WebsocketRejected, Stage::RequestSent)
+                        .with_detail(error)
+                })
+        }
         _ => Err(Failure::new(FailureKind::LocalPolicy, Stage::RequestSent)
             .with_detail(format!("outbound {} cannot be warmed", outbound.tag))),
     }
@@ -2684,6 +2743,19 @@ async fn finish_stack(
                 return wrap_vmess(s, v, destination).await;
             }
             if let OutboundProtocol::Shadowsocks(config) = &outbound.protocol {
+                let s = match config.outline_prefix.as_deref() {
+                    Some(raw) if !raw.trim().is_empty() => {
+                        let preset = zero_protocol::outline_prefix::OutlinePrefixPreset::parse(raw)
+                            .map_err(|error| {
+                                Failure::new(FailureKind::LocalPolicy, Stage::RequestSent)
+                                    .with_detail(format!("Outline prefix: {error}"))
+                            })?;
+                        boxed(zero_protocol::outline_prefix::OutlinePrefixStream::new(
+                            s, &preset,
+                        ))
+                    }
+                    _ => s,
+                };
                 if config.method.is_2022() {
                     let stream = zero_protocol::shadowsocks2022::Stream::client(
                         s,
@@ -2774,6 +2846,33 @@ async fn finish_stack(
                 }
                 _ => Ok(s),
             }
+        }
+        Transport::WebTunnel(w) => {
+            let host = w.host.as_deref().unwrap_or(fallback_host);
+            let mut wt_cfg = zero_transport::webtunnel::WebTunnelConfig::new(host, w.path.as_ref());
+            if let Some(ua) = w
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.as_ref())
+            {
+                wt_cfg = wt_cfg.with_user_agent(ua);
+            }
+            let s = zero_transport::webtunnel::connect(secured, &wt_cfg)
+                .await
+                .map_err(|error| {
+                    Failure::new(FailureKind::WebsocketRejected, Stage::RequestSent)
+                        .with_detail(error)
+                })?;
+            if let OutboundProtocol::Vmess(v) = &outbound.protocol {
+                return wrap_vmess(s, v, destination).await;
+            }
+            if let OutboundProtocol::Vless(v) = &outbound.protocol {
+                if v.encrypted() {
+                    return send_vless(boxed(s), v, destination, &header).await;
+                }
+            }
+            Ok(with_header(s, header))
         }
         Transport::HttpUpgrade(w) => {
             let cfg = WsConfig {
@@ -3036,6 +3135,15 @@ fn protocol_header(outbound: &Outbound, destination: &Destination) -> Result<Vec
         OutboundProtocol::Tuic(_) => Ok(Vec::new()),
         OutboundProtocol::Juicity(_) => Ok(Vec::new()),
         OutboundProtocol::AmneziaWireguard(_) => Ok(Vec::new()),
+        OutboundProtocol::Dnstt(_)
+        | OutboundProtocol::Mtproto(_)
+        | OutboundProtocol::Naive(_)
+        | OutboundProtocol::Opera(_)
+        | OutboundProtocol::Sstp(_)
+        | OutboundProtocol::OpenVpn(_)
+        | OutboundProtocol::Snowflake(_)
+        | OutboundProtocol::Fluxcore(_)
+        | OutboundProtocol::OpenRung(_) => Ok(Vec::new()),
         other => Err(
             Failure::new(FailureKind::LocalPolicy, Stage::RequestSent).with_detail(format!(
                 "outbound protocol {} does not open proxied streams",

@@ -4,12 +4,16 @@
 //! `RuntimeConfig`. The runtime never sees a `serde_json::Value`
 //! (RESEARCH-01 §4).
 
+pub mod clash_import;
 pub mod dns;
+pub mod firewall;
+pub mod iran;
 pub mod merge;
 pub mod model;
 pub mod presets;
 pub mod routing;
 pub mod share_link;
+pub mod singbox_import;
 pub mod xhttp;
 pub mod xray_json;
 

@@ -7,6 +7,7 @@ pub mod accounts;
 pub mod api;
 pub mod cdn_check;
 mod dns_out;
+pub mod engines;
 pub mod events;
 mod google_front;
 pub mod host;

@@ -31,6 +31,7 @@ zero-tun = { workspace = true }
 zero-tor = { workspace = true, optional = true }
 zero-psiphon = { workspace = true, optional = true }
 zero-masterdns = { workspace = true }
+zero-engines = { path = "../zero-engines", version = "0.1.0" }
 # Inbound TLS configurations are compiled once per generation and cached.
 rustls = { workspace = true }
 socket2 = { workspace = true }
